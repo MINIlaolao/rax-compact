@@ -2,3 +2,8 @@ rax-test
 rax-oom-test
 *.o
 *.dSYM
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.log
