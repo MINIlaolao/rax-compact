@@ -36,6 +36,10 @@
 #include <stdio.h>
 #include <errno.h>
 #include <math.h>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define RAX_SSE2
+#endif
 #include "rax.h"
 
 #ifndef RAX_MALLOC_INCLUDE
@@ -51,8 +55,6 @@ void *raxNotFound = (void*)"rax-not-found-pointer";
 
 /* -------------------------------- Debugging ------------------------------ */
 
-void raxDebugShowNode(const char *msg, raxNode *n);
-
 /* Turn debugging messages on/off by compiling with RAX_DEBUG_MSG macro on.
  * When RAX_DEBUG_MSG is defined by default Rax operations will emit a lot
  * of debugging info to the standard output, however you can still turn
@@ -66,10 +68,8 @@ void raxDebugShowNode(const char *msg, raxNode *n);
         fflush(stdout);                                                        \
     }
 
-#define debugnode(msg,n) raxDebugShowNode(msg,n)
 #else
 #define debugf(...)
-#define debugnode(msg,n)
 #endif
 
 /* By default log debug info if RAX_DEBUG_MSG is defined. */
@@ -82,1867 +82,1403 @@ void raxSetDebugMsg(int onoff) {
     raxDebugMsg = onoff;
 }
 
-/* ------------------------- raxStack functions --------------------------
- * The raxStack is a simple stack of pointers that is capable of switching
- * from using a stack-allocated array to dynamic heap once a given number of
- * items are reached. It is used in order to retain the list of parent nodes
- * while walking the radix tree in order to implement certain operations that
- * need to navigate the tree upward.
- * ------------------------------------------------------------------------- */
-
-/* Initialize the stack. */
-static inline void raxStackInit(raxStack *ts) {
-    ts->stack = ts->static_items;
-    ts->items = 0;
-    ts->maxitems = RAX_STACK_STATIC_ITEMS;
-    ts->oom = 0;
-}
-
-/* Push an item into the stack, returns 1 on success, 0 on out of memory. */
-static inline int raxStackPush(raxStack *ts, void *ptr) {
-    if (ts->items == ts->maxitems) {
-        if (ts->stack == ts->static_items) {
-            ts->stack = rax_malloc(sizeof(void*)*ts->maxitems*2);
-            if (ts->stack == NULL) {
-                ts->stack = ts->static_items;
-                ts->oom = 1;
-                errno = ENOMEM;
-                return 0;
-            }
-            memcpy(ts->stack,ts->static_items,sizeof(void*)*ts->maxitems);
-        } else {
-            void **newalloc = rax_realloc(ts->stack,sizeof(void*)*ts->maxitems*2);
-            if (newalloc == NULL) {
-                ts->oom = 1;
-                errno = ENOMEM;
-                return 0;
-            }
-            ts->stack = newalloc;
-        }
-        ts->maxitems *= 2;
-    }
-    ts->stack[ts->items] = ptr;
-    ts->items++;
-    return 1;
-}
-
-/* Pop an item from the stack, the function returns NULL if there are no
- * items to pop. */
-static inline void *raxStackPop(raxStack *ts) {
-    if (ts->items == 0) return NULL;
-    ts->items--;
-    return ts->stack[ts->items];
-}
-
-/* Return the stack item at the top of the stack without actually consuming
- * it. */
-static inline void *raxStackPeek(raxStack *ts) {
-    if (ts->items == 0) return NULL;
-    return ts->stack[ts->items-1];
-}
-
-/* Free the stack in case we used heap allocation. */
-static inline void raxStackFree(raxStack *ts) {
-    if (ts->stack != ts->static_items) rax_free(ts->stack);
-}
-
-/* ----------------------------------------------------------------------------
- * Radix tree implementation
- * --------------------------------------------------------------------------*/
-
-/* Return the padding needed in the characters section of a node having size
- * 'nodesize'. The padding is needed to store the child pointers to aligned
- * addresses. Note that we add 4 to the node size because the node has a four
- * bytes header. */
-#define raxPadding(nodesize) ((sizeof(void*)-((nodesize+4) % sizeof(void*))) & (sizeof(void*)-1))
-
-/* Return the pointer to the last child pointer in a node. For the compressed
- * nodes this is the only child pointer. */
-#define raxNodeLastChildPtr(n) ((raxNode**) ( \
-    ((char*)(n)) + \
-    raxNodeCurrentLength(n) - \
-    sizeof(raxNode*) - \
-    (((n)->iskey && !(n)->isnull) ? sizeof(void*) : 0) \
-))
-
-/* Return the pointer to the first child pointer. */
-#define raxNodeFirstChildPtr(n) ((raxNode**) ( \
-    (n)->data + \
-    (n)->size + \
-    raxPadding((n)->size)))
-
-/* Return the current total size of the node. Note that the second line
- * computes the padding after the string of characters, needed in order to
- * save pointers to aligned addresses. */
-#define raxNodeCurrentLength(n) ( \
-    sizeof(raxNode)+(n)->size+ \
-    raxPadding((n)->size)+ \
-    ((n)->iscompr ? sizeof(raxNode*) : sizeof(raxNode*)*(n)->size)+ \
-    (((n)->iskey && !(n)->isnull)*sizeof(void*)) \
-)
-
-/* Allocate a new non compressed node with the specified number of children.
- * If datafiled is true, the allocation is made large enough to hold the
- * associated data pointer.
- * Returns the new node pointer. On out of memory NULL is returned. */
-raxNode *raxNewNode(size_t children, int datafield) {
-    size_t nodesize = sizeof(raxNode)+children+raxPadding(children)+
-                      sizeof(raxNode*)*children;
-    if (datafield) nodesize += sizeof(void*);
-    raxNode *node = rax_malloc(nodesize);
-    if (node == NULL) return NULL;
-    node->iskey = 0;
-    node->isnull = 0;
-    node->iscompr = 0;
-    node->size = children;
-    return node;
-}
-
-/* Allocate a new rax and return its pointer. On out of memory the function
- * returns NULL. */
-rax *raxNew(void) {
-    rax *rax = rax_malloc(sizeof(*rax));
-    if (rax == NULL) return NULL;
-    rax->numele = 0;
-    rax->numnodes = 1;
-    rax->head = raxNewNode(0,0);
-    if (rax->head == NULL) {
-        rax_free(rax);
-        return NULL;
-    } else {
-        return rax;
-    }
-}
-
-/* realloc the node to make room for auxiliary data in order
- * to store an item in that node. On out of memory NULL is returned. */
-raxNode *raxReallocForData(raxNode *n, void *data) {
-    if (data == NULL) return n; /* No reallocation needed, setting isnull=1 */
-    size_t curlen = raxNodeCurrentLength(n);
-    return rax_realloc(n,curlen+sizeof(void*));
-}
-
-/* Set the node auxiliary data to the specified pointer. */
-void raxSetData(raxNode *n, void *data) {
-    n->iskey = 1;
-    if (data != NULL) {
-        n->isnull = 0;
-        void **ndata = (void**)
-            ((char*)n+raxNodeCurrentLength(n)-sizeof(void*));
-        memcpy(ndata,&data,sizeof(data));
-    } else {
-        n->isnull = 1;
-    }
-}
-
-/* Get the node auxiliary data. */
-void *raxGetData(raxNode *n) {
-    if (n->isnull) return NULL;
-    void **ndata =(void**)((char*)n+raxNodeCurrentLength(n)-sizeof(void*));
-    void *data;
-    memcpy(&data,ndata,sizeof(data));
-    return data;
-}
-
-/* Add a new child to the node 'n' representing the character 'c' and return
- * its new pointer, as well as the child pointer by reference. Additionally
- * '***parentlink' is populated with the raxNode pointer-to-pointer of where
- * the new child was stored, which is useful for the caller to replace the
- * child pointer if it gets reallocated.
+/* A bytewise, path-compressed radix tree with sorted leaf blocks.
  *
- * On success the new parent node pointer is returned (it may change because
- * of the realloc, so the caller should discard 'n' and use the new value).
- * On out of memory NULL is returned, and the old node is still valid. */
-raxNode *raxAddChild(raxNode *n, unsigned char c, raxNode **childptr, raxNode ***parentlink) {
-    assert(n->iscompr == 0);
+ * Routing payload holds the parent, children[], increasing lower bounds for children
+ * 1..size-1, common prefix. Child zero also accepts end-of-string. Grouping
+ * adjacent byte ranges avoids splitting a sparse 256-way fanout into lots of
+ * tiny allocations. Each branch consumes only its own prefix. The pivot
+ * byte remains in its child's key because a range may span many bytes.
+ * Only branches need parent links. An optional size_t after the eight-byte
+ * header extends large prefixes. All pointer arrays precede byte streams.
+ *
+ * Leaf payload holds an optional presence mask, values, a common prefix,
+ * then fixed-stride suffixes or a stream of (shared,tail,bytes).
+ * shared counts bytes AFTER the common prefix, relative to the previous key.
+ * A tag carries 3 shared bits and 5 tail bits, with byte escapes at 7/31.
+ * Long suffixes get singleton blocks with the whole suffix in the prefix. This
+ * bounds scratch space independently of key length, including during OOM.
+ */
+enum { LEAF, BRANCH, CURSOR };
+enum { NO_VALUES, DENSE, SPARSE };
+#define BLOCK_KEYS RAX_BLOCK_KEYS
+#define SHORT_KEY RAX_ITER_STATIC_LEN
+#if BLOCK_KEYS > 32 || SHORT_KEY > 255
+#error "Block mask and length extensions require at most 32 keys of 255 bytes"
+#endif
 
-    size_t curlen = raxNodeCurrentLength(n);
-    n->size++;
-    size_t newlen = raxNodeCurrentLength(n);
-    n->size--; /* For now restore the orignal size. We'll update it only on
-                  success at the end. */
+typedef unsigned char byte;
+typedef struct {
+    const byte *key;
+    size_t len;
+    void *value;
+} Entry;
 
-    /* Alloc the new child we will link to 'n'. */
-    raxNode *child = raxNewNode(0,0);
-    if (child == NULL) return NULL;
+typedef struct {
+    Entry rows[BLOCK_KEYS+1];
+    byte keys[BLOCK_KEYS][SHORT_KEY];
+} Scratch;
 
-    /* Make space in the original node. */
-    raxNode *newn = rax_realloc(n,newlen);
-    if (newn == NULL) {
-        rax_free(child);
-        return NULL;
-    }
-    n = newn;
-
-    /* After the reallocation, we have up to 8/16 (depending on the system
-     * pointer size, and the required node padding) bytes at the end, that is,
-     * the additional char in the 'data' section, plus one pointer to the new
-     * child, plus the padding needed in order to store addresses into aligned
-     * locations.
-     *
-     * So if we start with the following node, having "abde" edges.
-     *
-     * Note:
-     * - We assume 4 bytes pointer for simplicity.
-     * - Each space below corresponds to one byte
-     *
-     * [HDR*][abde][Aptr][Bptr][Dptr][Eptr]|AUXP|
-     *
-     * After the reallocation we need: 1 byte for the new edge character
-     * plus 4 bytes for a new child pointer (assuming 32 bit machine).
-     * However after adding 1 byte to the edge char, the header + the edge
-     * characters are no longer aligned, so we also need 3 bytes of padding.
-     * In total the reallocation will add 1+4+3 bytes = 8 bytes:
-     *
-     * (Blank bytes are represented by ".")
-     *
-     * [HDR*][abde][Aptr][Bptr][Dptr][Eptr]|AUXP|[....][....]
-     *
-     * Let's find where to insert the new child in order to make sure
-     * it is inserted in-place lexicographically. Assuming we are adding
-     * a child "c" in our case pos will be = 2 after the end of the following
-     * loop. */
-    int pos;
-    for (pos = 0; pos < n->size; pos++) {
-        if (n->data[pos] > c) break;
-    }
-
-    /* Now, if present, move auxiliary data pointer at the end
-     * so that we can mess with the other data without overwriting it.
-     * We will obtain something like that:
-     *
-     * [HDR*][abde][Aptr][Bptr][Dptr][Eptr][....][....]|AUXP|
-     */
-    unsigned char *src, *dst;
-    if (n->iskey && !n->isnull) {
-        src = ((unsigned char*)n+curlen-sizeof(void*));
-        dst = ((unsigned char*)n+newlen-sizeof(void*));
-        memmove(dst,src,sizeof(void*));
-    }
-
-    /* Compute the "shift", that is, how many bytes we need to move the
-     * pointers section forward because of the addition of the new child
-     * byte in the string section. Note that if we had no padding, that
-     * would be always "1", since we are adding a single byte in the string
-     * section of the node (where now there is "abde" basically).
-     *
-     * However we have padding, so it could be zero, or up to 8.
-     *
-     * Another way to think at the shift is, how many bytes we need to
-     * move child pointers forward *other than* the obvious sizeof(void*)
-     * needed for the additional pointer itself. */
-    size_t shift = newlen - curlen - sizeof(void*);
-
-    /* We said we are adding a node with edge 'c'. The insertion
-     * point is between 'b' and 'd', so the 'pos' variable value is
-     * the index of the first child pointer that we need to move forward
-     * to make space for our new pointer.
-     *
-     * To start, move all the child pointers after the insertion point
-     * of shift+sizeof(pointer) bytes on the right, to obtain:
-     *
-     * [HDR*][abde][Aptr][Bptr][....][....][Dptr][Eptr]|AUXP|
-     */
-    src = n->data+n->size+
-          raxPadding(n->size)+
-          sizeof(raxNode*)*pos;
-    memmove(src+shift+sizeof(raxNode*),src,sizeof(raxNode*)*(n->size-pos));
-
-    /* Move the pointers to the left of the insertion position as well. Often
-     * we don't need to do anything if there was already some padding to use. In
-     * that case the final destination of the pointers will be the same, however
-     * in our example there was no pre-existing padding, so we added one byte
-     * plus thre bytes of padding. After the next memmove() things will look
-     * like thata:
-     *
-     * [HDR*][abde][....][Aptr][Bptr][....][Dptr][Eptr]|AUXP|
-     */
-    if (shift) {
-        src = (unsigned char*) raxNodeFirstChildPtr(n);
-        memmove(src+shift,src,sizeof(raxNode*)*pos);
-    }
-
-    /* Now make the space for the additional char in the data section,
-     * but also move the pointers before the insertion point to the right
-     * by shift bytes, in order to obtain the following:
-     *
-     * [HDR*][ab.d][e...][Aptr][Bptr][....][Dptr][Eptr]|AUXP|
-     */
-    src = n->data+pos;
-    memmove(src+1,src,n->size-pos);
-
-    /* We can now set the character and its child node pointer to get:
-     *
-     * [HDR*][abcd][e...][Aptr][Bptr][....][Dptr][Eptr]|AUXP|
-     * [HDR*][abcd][e...][Aptr][Bptr][Cptr][Dptr][Eptr]|AUXP|
-     */
-    n->data[pos] = c;
-    n->size++;
-    src = (unsigned char*) raxNodeFirstChildPtr(n);
-    raxNode **childfield = (raxNode**)(src+sizeof(raxNode*)*pos);
-    memcpy(childfield,&child,sizeof(child));
-    *childptr = child;
-    *parentlink = childfield;
-    return n;
+static inline size_t extension(size_t len) {
+    return len < UINT16_MAX ? 0 : sizeof(size_t);
 }
 
-/* Turn the node 'n', that must be a node without any children, into a
- * compressed node representing a set of nodes linked one after the other
- * and having exactly one child each. The node can be a key or not: this
- * property and the associated value if any will be preserved.
- *
- * The function also returns a child node, since the last node of the
- * compressed chain cannot be part of the chain: it has zero children while
- * we can only compress inner nodes with exactly one child each. */
-raxNode *raxCompressNode(raxNode *n, unsigned char *s, size_t len, raxNode **child) {
-    assert(n->size == 0 && n->iscompr == 0);
-    void *data = NULL; /* Initialized only to avoid warnings. */
-    size_t newsize;
-
-    debugf("Compress node: %.*s\n", (int)len,s);
-
-    /* Allocate the child to link to this node. */
-    *child = raxNewNode(0,0);
-    if (*child == NULL) return NULL;
-
-    /* Make space in the parent node. */
-    newsize = sizeof(raxNode)+len+raxPadding(len)+sizeof(raxNode*);
-    if (n->iskey) {
-        data = raxGetData(n); /* To restore it later. */
-        if (!n->isnull) newsize += sizeof(void*);
-    }
-    raxNode *newn = rax_realloc(n,newsize);
-    if (newn == NULL) {
-        rax_free(*child);
-        return NULL;
-    }
-    n = newn;
-
-    n->iscompr = 1;
-    n->size = len;
-    memcpy(n->data,s,len);
-    if (n->iskey) raxSetData(n,data);
-    raxNode **childfield = raxNodeLastChildPtr(n);
-    memcpy(childfield,child,sizeof(*child));
-    return n;
+static inline void setPrefix(raxNode *n, size_t len) {
+    n->prefix = len < UINT16_MAX ? (uint16_t)len : UINT16_MAX;
+    if (n->prefix == UINT16_MAX) memcpy(n+1,&len,sizeof(len));
 }
 
-/* Low level function that walks the tree looking for the string
- * 's' of 'len' bytes. The function returns the number of characters
- * of the key that was possible to process: if the returned integer
- * is the same as 'len', then it means that the node corresponding to the
- * string was found (however it may not be a key in case the node->iskey is
- * zero or if simply we stopped in the middle of a compressed node, so that
- * 'splitpos' is non zero).
- *
- * Otherwise if the returned integer is not the same as 'len', there was an
- * early stop during the tree walk because of a character mismatch.
- *
- * The node where the search ended (because the full string was processed
- * or because there was an early stop) is returned by reference as
- * '*stopnode' if the passed pointer is not NULL. This node link in the
- * parent's node is returned as '*plink' if not NULL. Finally, if the
- * search stopped in a compressed node, '*splitpos' returns the index
- * inside the compressed node where the search ended. This is useful to
- * know where to split the node for insertion.
- *
- * Note that when we stop in the middle of a compressed node with
- * a perfect match, this function will return a length equal to the
- * 'len' argument (all the key matched), and will return a *splitpos which is
- * always positive (that will represent the index of the character immediately
- * *after* the last match in the current compressed node).
- *
- * When instead we stop at a compressed node and *splitpos is zero, it
- * means that the current node represents the key (that is, none of the
- * compressed node characters are needed to represent the key, just all
- * its parents nodes). */
-static inline size_t raxLowWalk(rax *rax, unsigned char *s, size_t len, raxNode **stopnode, raxNode ***plink, int *splitpos, raxStack *ts) {
-    raxNode *h = rax->head;
-    raxNode **parentlink = &rax->head;
+static inline size_t prefixLen(raxNode *n) {
+    if (n->prefix != UINT16_MAX) return n->prefix;
+    size_t len;
+    memcpy(&len,n+1,sizeof(len));
+    return len;
+}
 
-    size_t i = 0; /* Position in the string. */
-    size_t j = 0; /* Position in the node children (or bytes if compressed).*/
-    while(h->size && i < len) {
-        debugnode("Lookup current node",h);
-        unsigned char *v = h->data;
+static inline byte *payload(raxNode *n) {
+    return (byte *)(n+1)+extension(n->prefix);
+}
 
-        if (h->iscompr) {
-            for (j = 0; j < h->size && i < len; j++, i++) {
-                if (v[j] != s[i]) break;
-            }
-            if (j != h->size) break;
-        } else {
-            /* Even when h->size is large, linear scan provides good
-             * performances compared to other approaches that are in theory
-             * more sounding, like performing a binary search. */
-            for (j = 0; j < h->size; j++) {
-                if (v[j] == s[i]) break;
-            }
-            if (j == h->size) break;
-            i++;
-        }
+static inline raxNode **links(raxNode *n) {
+    return (raxNode **)payload(n);
+}
 
-        if (ts) raxStackPush(ts,h); /* Save stack of parent nodes. */
-        raxNode **children = raxNodeFirstChildPtr(h);
-        if (h->iscompr) j = 0; /* Compressed node only child is at index 0. */
-        memcpy(&h,children+j,sizeof(h));
-        parentlink = children+j;
-        j = 0; /* If the new node is compressed and we do not
-                  iterate again (since i == l) set the split
-                  position to 0 to signal this node represents
-                  the searched key. */
-    }
-    debugnode("Lookup stop node is",h);
-    if (stopnode) *stopnode = h;
-    if (plink) *plink = parentlink;
-    if (splitpos && h->iscompr) *splitpos = j;
+static inline raxNode **children(raxNode *n) {
+    return links(n)+1;
+}
+
+static inline raxNode *parentOf(raxNode *n) {
+    return links(n)[0];
+}
+
+static inline byte *bounds(raxNode *n) {
+    return (byte *)(children(n)+n->size);
+}
+
+static inline byte *branchPrefix(raxNode *n) {
+    return bounds(n)+n->size-1;
+}
+
+static inline int compare(const byte *a, size_t alen, const byte *b, size_t blen) {
+    size_t len = alen < blen ? alen : blen;
+    int cmp = len ? memcmp(a,b,len) : 0;
+    return cmp ? cmp : (alen > blen) - (alen < blen);
+}
+
+static size_t common(const byte *a, size_t alen, const byte *b, size_t blen) {
+    size_t len = alen < blen ? alen : blen, i = 0;
+    while (i < len && a[i] == b[i]) i++;
     return i;
 }
 
-/* Insert the element 's' of size 'len', setting as auxiliary data
- * the pointer 'data'. If the element is already present, the associated
- * data is updated (only if 'overwrite' is set to 1), and 0 is returned,
- * otherwise the element is inserted and 1 is returned. On out of memory the
- * function returns 0 as well but sets errno to ENOMEM, otherwise errno will
- * be set to 0.
- */
-int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **old, int overwrite) {
-    size_t i;
-    int j = 0; /* Split position. If raxLowWalk() stops in a compressed
-                  node, the index 'j' represents the char we stopped within the
-                  compressed node, that is, the position where to split the
-                  node for insertion. */
-    raxNode *h, **parentlink;
+static inline unsigned popcount(uint32_t mask) {
+    mask -= (mask >> 1) & 0x55555555u;
+    mask = (mask & 0x33333333u) + ((mask >> 2) & 0x33333333u);
+    return (((mask + (mask >> 4)) & 0x0f0f0f0fu) * 0x01010101u) >> 24;
+}
 
-    debugf("### Insert %.*s with value %p\n", (int)len, s, data);
-    i = raxLowWalk(rax,s,len,&h,&parentlink,&j,NULL);
-
-    /* If i == len we walked following the whole string. If we are not
-     * in the middle of a compressed node, the string is either already
-     * inserted or this middle node is currently not a key, but can represent
-     * our key. We have just to reallocate the node and make space for the
-     * data pointer. */
-    if (i == len && (!h->iscompr || j == 0 /* not in the middle if j is 0 */)) {
-        debugf("### Insert: node representing key exists\n");
-        /* Make space for the value pointer if needed. */
-        if (!h->iskey || (h->isnull && overwrite)) {
-            h = raxReallocForData(h,data);
-            if (h) memcpy(parentlink,&h,sizeof(h));
-        }
-        if (h == NULL) {
-            errno = ENOMEM;
-            return 0;
-        }
-
-        /* Update the existing key if there is already one. */
-        if (h->iskey) {
-            if (old) *old = raxGetData(h);
-            if (overwrite) raxSetData(h,data);
-            errno = 0;
-            return 0; /* Element already exists. */
-        }
-
-        /* Otherwise set the node as a key. Note that raxSetData()
-         * will set h->iskey. */
-        raxSetData(h,data);
-        rax->numele++;
-        return 1; /* Element inserted. */
+/* End-of-key sorts before byte zero. */
+static inline unsigned route(raxNode *n, const byte *s, size_t len) {
+    if (len <= prefixLen(n) || n->size == 1) return 0;
+    unsigned c = s[prefixLen(n)], i = 0;
+    byte *p = bounds(n);
+    unsigned count = n->size-1;
+    /* Contiguous pivot ranges have a direct byte-to-slot mapping. */
+    if (p[count-1]-p[0] == (int)count-1) {
+        if (c < p[0]) return 0;
+        if (c >= p[count-1]) return count;
+        return c-p[0]+1;
     }
-
-    /* If the node we stopped at is a compressed node, we need to
-     * split it before to continue.
-     *
-     * Splitting a compressed node have a few possible cases.
-     * Imagine that the node 'h' we are currently at is a compressed
-     * node contaning the string "ANNIBALE" (it means that it represents
-     * nodes A -> N -> N -> I -> B -> A -> L -> E with the only child
-     * pointer of this node pointing at the 'E' node, because remember that
-     * we have characters at the edges of the graph, not inside the nodes
-     * themselves.
-     *
-     * In order to show a real case imagine our node to also point to
-     * another compressed node, that finally points at the node without
-     * children, representing 'O':
-     *
-     *     "ANNIBALE" -> "SCO" -> []
-     *
-     * When inserting we may face the following cases. Note that all the cases
-     * require the insertion of a non compressed node with exactly two
-     * children, except for the last case which just requires splitting a
-     * compressed node.
-     *
-     * 1) Inserting "ANNIENTARE"
-     *
-     *               |B| -> "ALE" -> "SCO" -> []
-     *     "ANNI" -> |-|
-     *               |E| -> (... continue algo ...) "NTARE" -> []
-     *
-     * 2) Inserting "ANNIBALI"
-     *
-     *                  |E| -> "SCO" -> []
-     *     "ANNIBAL" -> |-|
-     *                  |I| -> (... continue algo ...) []
-     *
-     * 3) Inserting "AGO" (Like case 1, but set iscompr = 0 into original node)
-     *
-     *            |N| -> "NIBALE" -> "SCO" -> []
-     *     |A| -> |-|
-     *            |G| -> (... continue algo ...) |O| -> []
-     *
-     * 4) Inserting "CIAO"
-     *
-     *     |A| -> "NNIBALE" -> "SCO" -> []
-     *     |-|
-     *     |C| -> (... continue algo ...) "IAO" -> []
-     *
-     * 5) Inserting "ANNI"
-     *
-     *     "ANNI" -> "BALE" -> "SCO" -> []
-     *
-     * The final algorithm for insertion covering all the above cases is as
-     * follows.
-     *
-     * ============================= ALGO 1 =============================
-     *
-     * For the above cases 1 to 4, that is, all cases where we stopped in
-     * the middle of a compressed node for a character mismatch, do:
-     *
-     * Let $SPLITPOS be the zero-based index at which, in the
-     * compressed node array of characters, we found the mismatching
-     * character. For example if the node contains "ANNIBALE" and we add
-     * "ANNIENTARE" the $SPLITPOS is 4, that is, the index at which the
-     * mismatching character is found.
-     *
-     * 1. Save the current compressed node $NEXT pointer (the pointer to the
-     *    child element, that is always present in compressed nodes).
-     *
-     * 2. Create "split node" having as child the non common letter
-     *    at the compressed node. The other non common letter (at the key)
-     *    will be added later as we continue the normal insertion algorithm
-     *    at step "6".
-     *
-     * 3a. IF $SPLITPOS == 0:
-     *     Replace the old node with the split node, by copying the auxiliary
-     *     data if any. Fix parent's reference. Free old node eventually
-     *     (we still need its data for the next steps of the algorithm).
-     *
-     * 3b. IF $SPLITPOS != 0:
-     *     Trim the compressed node (reallocating it as well) in order to
-     *     contain $splitpos characters. Change chilid pointer in order to link
-     *     to the split node. If new compressed node len is just 1, set
-     *     iscompr to 0 (layout is the same). Fix parent's reference.
-     *
-     * 4a. IF the postfix len (the length of the remaining string of the
-     *     original compressed node after the split character) is non zero,
-     *     create a "postfix node". If the postfix node has just one character
-     *     set iscompr to 0, otherwise iscompr to 1. Set the postfix node
-     *     child pointer to $NEXT.
-     *
-     * 4b. IF the postfix len is zero, just use $NEXT as postfix pointer.
-     *
-     * 5. Set child[0] of split node to postfix node.
-     *
-     * 6. Set the split node as the current node, set current index at child[1]
-     *    and continue insertion algorithm as usually.
-     *
-     * ============================= ALGO 2 =============================
-     *
-     * For case 5, that is, if we stopped in the middle of a compressed
-     * node but no mismatch was found, do:
-     *
-     * Let $SPLITPOS be the zero-based index at which, in the
-     * compressed node array of characters, we stopped iterating because
-     * there were no more keys character to match. So in the example of
-     * the node "ANNIBALE", addig the string "ANNI", the $SPLITPOS is 4.
-     *
-     * 1. Save the current compressed node $NEXT pointer (the pointer to the
-     *    child element, that is always present in compressed nodes).
-     *
-     * 2. Create a "postfix node" containing all the characters from $SPLITPOS
-     *    to the end. Use $NEXT as the postfix node child pointer.
-     *    If the postfix node length is 1, set iscompr to 0.
-     *    Set the node as a key with the associated value of the new
-     *    inserted key.
-     *
-     * 3. Trim the current node to contain the first $SPLITPOS characters.
-     *    As usually if the new node length is just 1, set iscompr to 0.
-     *    Take the iskey / associated value as it was in the orignal node.
-     *    Fix the parent's reference.
-     *
-     * 4. Set the postfix node as the only child pointer of the trimmed
-     *    node created at step 1.
-     */
-
-    /* ------------------------- ALGORITHM 1 --------------------------- */
-    if (h->iscompr && i != len) {
-        debugf("ALGO 1: Stopped at compressed node %.*s (%p)\n",
-            h->size, h->data, (void*)h);
-        debugf("Still to insert: %.*s\n", (int)(len-i), s+i);
-        debugf("Splitting at %d: '%c'\n", j, ((char*)h->data)[j]);
-        debugf("Other (key) letter is '%c'\n", s[i]);
-
-        /* 1: Save next pointer. */
-        raxNode **childfield = raxNodeLastChildPtr(h);
-        raxNode *next;
-        memcpy(&next,childfield,sizeof(next));
-        debugf("Next is %p\n", (void*)next);
-        debugf("iskey %d\n", h->iskey);
-        if (h->iskey) {
-            debugf("key value is %p\n", raxGetData(h));
+#ifdef RAX_SSE2
+    /* Multiway branches have a parent slot and at least two child pointers.
+     * A short pivot vector can therefore be loaded right-aligned without
+     * reading outside the allocation, even when the prefix is empty. */
+    if (count <= 32) {
+        __m128i target = _mm_set1_epi8((char)c);
+        __m128i pivots = _mm_loadu_si128((const __m128i *)(p+count-16));
+        unsigned mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                              _mm_min_epu8(pivots,target),pivots));
+        if (count > 16) {
+            pivots = _mm_loadu_si128((const __m128i *)p);
+            unsigned first = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                                _mm_min_epu8(pivots,target),pivots));
+            mask = first | (mask << (count-16));
+        } else {
+            mask >>= 16-count;
         }
-
-        /* Set the length of the additional nodes we will need. */
-        size_t trimmedlen = j;
-        size_t postfixlen = h->size - j - 1;
-        int split_node_is_key = !trimmedlen && h->iskey && !h->isnull;
-        size_t nodesize;
-
-        /* 2: Create the split node. Also allocate the other nodes we'll need
-         *    ASAP, so that it will be simpler to handle OOM. */
-        raxNode *splitnode = raxNewNode(1, split_node_is_key);
-        raxNode *trimmed = NULL;
-        raxNode *postfix = NULL;
-
-        if (trimmedlen) {
-            nodesize = sizeof(raxNode)+trimmedlen+raxPadding(trimmedlen)+
-                       sizeof(raxNode*);
-            if (h->iskey && !h->isnull) nodesize += sizeof(void*);
-            trimmed = rax_malloc(nodesize);
+        return popcount(mask);
+    }
+#endif
+    if (count > 16) {
+        unsigned hi = count;
+        while (i < hi) {
+            unsigned mid = (i+hi)/2;
+            if (p[mid] <= c) i = mid+1;
+            else hi = mid;
         }
+    } else {
+        while (i < count && p[i] <= c) i++;
+    }
+    return i;
+}
 
-        if (postfixlen) {
-            nodesize = sizeof(raxNode)+postfixlen+raxPadding(postfixlen)+
-                       sizeof(raxNode*);
-            postfix = rax_malloc(nodesize);
+static raxNode *newBranch(unsigned count, const byte *prefix, size_t len) {
+    size_t base = sizeof(raxNode)+extension(len)+(count+1)*sizeof(raxNode*)+count-1;
+    if (len > SIZE_MAX-base) return NULL;
+    raxNode *n = rax_malloc(base+len);
+    if (!n) return NULL;
+    memset(n,0,sizeof(*n));
+    n->kind = BRANCH;
+    n->iscompr = len != 0;
+    setPrefix(n,len);
+    n->size = (uint16_t)count;
+    if (len && prefix) memcpy(branchPrefix(n),prefix,len);
+    return n;
+}
+
+static void attach(rax *rt, raxNode *parent, unsigned slot, raxNode *n) {
+    if (parent) children(parent)[slot] = n;
+    else rt->head = n;
+    if (n->kind == BRANCH) links(n)[0] = parent;
+}
+
+static unsigned childIndex(raxNode *parent, raxNode *child) {
+    unsigned i = 0;
+    while (children(parent)[i] != child) i++;
+    return i;
+}
+
+/* Repair branch backlinks only after a successful replacement. */
+static void adopt(raxNode *n) {
+    for (unsigned i = 0; i < n->size; i++) {
+        raxNode *child = children(n)[i];
+        if (child->kind == BRANCH) links(child)[0] = n;
+    }
+}
+
+/* Expand the parent's ranges if the split consumed no new bytes. Both
+ * children already exclude the common prefix. Nothing can fail after
+ * publishing the branch. */
+static int split(rax *rt, raxNode *parent, unsigned slot, size_t depth,
+                 const byte *rightKey, raxNode *left, raxNode *right) {
+    int expand = parent && !depth;
+    raxNode *n = expand ? newBranch(parent->size+1,branchPrefix(parent),prefixLen(parent))
+                        : newBranch(2,rightKey,depth);
+    if (!n) return 0;
+    if (expand) {
+        raxNode *grand = parentOf(parent);
+        unsigned after = parent->size-slot-1;
+        memcpy(children(n),children(parent),slot*sizeof(raxNode*));
+        memcpy(children(n)+slot+2,children(parent)+slot+1,after*sizeof(raxNode*));
+        memcpy(bounds(n),bounds(parent),slot);
+        memcpy(bounds(n)+slot+1,bounds(parent)+slot,after);
+        attach(rt,grand,grand ? childIndex(grand,parent) : 0,n);
+        rax_free(parent);
+    } else {
+        attach(rt,parent,slot,n);
+        slot = 0;
+        rt->numnodes++;
+    }
+    bounds(n)[slot] = rightKey[depth];
+    children(n)[slot] = left;
+    children(n)[slot+1] = right;
+    adopt(n);
+    rt->numnodes++;
+    debugf("split at %zu, %u children\n",depth,n->size);
+    return 1;
+}
+
+static inline uint32_t maskOf(raxNode *n) {
+    uint32_t mask;
+    memcpy(&mask,payload(n),sizeof(mask));
+    return mask;
+}
+
+/* The sparse mask leaves 64-bit pointers unaligned. */
+static inline byte *valueSlot(raxNode *n, unsigned i) {
+    if (n->values == NO_VALUES) return NULL;
+    if (n->values == DENSE) return payload(n)+i*sizeof(void*);
+    uint32_t mask = maskOf(n), bit = UINT32_C(1) << i;
+    if (!(mask & bit)) return NULL;
+    return payload(n)+sizeof(mask)+popcount(mask & (bit-1))*sizeof(void*);
+}
+
+static inline void *valueAt(raxNode *n, unsigned i) {
+    byte *slot = valueSlot(n,i);
+    void *value = NULL;
+    if (slot) memcpy(&value,slot,sizeof(value));
+    return value;
+}
+
+static inline byte *leafPrefix(raxNode *n) {
+    byte *p = (byte *)payload(n);
+    if (n->values == DENSE) return p+n->size*sizeof(void*);
+    if (n->values == NO_VALUES) return p;
+    return p+sizeof(uint32_t)+popcount(maskOf(n))*sizeof(void*);
+}
+
+static inline byte *readRecord(byte *p, unsigned *shared, unsigned *tail) {
+    unsigned tag = *p++;
+    *shared = tag >> 5;
+    *tail = tag & 31;
+    if (*shared == 7) *shared = *p++;
+    if (*tail == 31) *tail = *p++;
+    return p;
+}
+
+static inline byte *emit(byte *p, unsigned shared, const byte *s, unsigned tail) {
+    *p++ = (byte)(((shared < 7 ? shared : 7) << 5) | (tail < 31 ? tail : 31));
+    if (shared >= 7) *p++ = (byte)shared;
+    if (tail >= 31) *p++ = (byte)tail;
+    if (tail) memcpy(p,s,tail);
+    return p+tail;
+}
+
+/* For two-byte strides whose high nibbles are constant, keep those
+ * nibbles once and store one ordered byte per pair. */
+static inline byte pairBase(const byte *p) {
+    return (byte)((p[0] & 0xf0) | (p[1] >> 4));
+}
+
+static inline byte pairCode(const byte *p) {
+    return (byte)((p[0] << 4) | (p[1] & 15));
+}
+
+static inline void decodePair(byte *dst, const byte *stream, unsigned i) {
+    byte code = stream[i+1];
+    dst[0] = (byte)((stream[0] & 0xf0) | (code >> 4));
+    dst[1] = (byte)((stream[0] << 4) | (code & 15));
+}
+
+/* When shrinking in place, retain the previous base prefix and permit
+ * the previous stride. Removing a record can only increase its successor's
+ * tail by bytes taken from that record. At most one extra length byte is
+ * needed, covered by the removed header (a longer shared length already
+ * had its own extension). Thus even a failed shrink realloc is harmless. */
+static raxNode *pack(Entry *rows, unsigned count, raxNode *reuse) {
+    size_t base = 0, encoded = 0;
+    unsigned nonnull = 0, width = 0;
+    uint32_t mask = 0;
+    byte shared[BLOCK_KEYS];
+    if (count) {
+        Entry *last = rows+count-1;
+        base = count == 1 ? rows->len : reuse ? prefixLen(reuse) :
+               common(rows->key,rows->len,last->key,last->len);
+        width = (unsigned)(rows->len-base);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        Entry *e = rows+i;
+        if (e->value) {
+            mask |= UINT32_C(1) << i;
+            nonnull++;
         }
-
-        /* OOM? Abort now that the tree is untouched. */
-        if (splitnode == NULL ||
-            (trimmedlen && trimmed == NULL) ||
-            (postfixlen && postfix == NULL))
-        {
-            rax_free(splitnode);
-            rax_free(trimmed);
-            rax_free(postfix);
-            errno = ENOMEM;
-            return 0;
+        if (e->len-base != width) width = 0;
+        size_t lcp = i && e[-1].len && e->len ? common(e[-1].key+base,e[-1].len-base,
+                                e->key+base,e->len-base) : 0;
+        size_t tail = e->len-base-lcp;
+        shared[i] = (byte)lcp;
+        encoded += 1 + (lcp >= 7) + (tail >= 31) + tail;
+    }
+    int pair = width == 2;
+    byte high = 0;
+    if (pair) {
+        high = pairBase(rows->key+base);
+        for (unsigned i = 1; i < count; i++) {
+            if (pairBase(rows[i].key+base) != high) { pair = 0; break; }
         }
-        splitnode->data[0] = h->data[j];
+    }
+    if (count == 1) encoded = 0;
+    if (pair) encoded = 1+count;
+    else if (width && width*count <= encoded) encoded = width*count;
+    else width = 0;
+    unsigned mode = !nonnull ? NO_VALUES :
+                    (count-nonnull)*sizeof(void*) > sizeof(mask) ? SPARSE : DENSE;
+    size_t overhead = sizeof(raxNode)+extension(base)+encoded+
+                      (mode == DENSE ? count : nonnull)*sizeof(void*)+
+                      (mode == SPARSE ? sizeof(mask) : 0);
+    if (base > SIZE_MAX-overhead) return NULL;
+    size_t bytes = base+overhead;
+    raxNode *n = reuse ? reuse : rax_malloc(bytes);
+    if (!n) return NULL;
+    memset(n,0,sizeof(*n));
+    n->size = (uint16_t)count;
+    setPrefix(n,base);
+    n->values = (byte)mode;
+    n->width = (byte)width;
+    n->pair = pair;
+    n->encoded = (uint16_t)encoded;
+    n->iskey = count != 0;
+    n->iscompr = base != 0;
+    n->isnull = nonnull == 0;
+    byte *p = (byte *)payload(n);
+    if (mode == SPARSE) {
+        memcpy(p,&mask,sizeof(mask));
+        p += sizeof(mask);
+    }
+    if (mode != NO_VALUES) {
+        for (unsigned i = 0; i < count; i++) {
+            if (mode == SPARSE && !rows[i].value) continue;
+            memcpy(p,&rows[i].value,sizeof(void*));
+            p += sizeof(void*);
+        }
+    }
+    if (base) memcpy(p,rows->key,base);
+    p += base;
+    if (pair) *p++ = high;
+    for (unsigned i = 0; count > 1 && i < count; i++) {
+        unsigned lcp = width ? 0 : shared[i];
+        unsigned tail = (unsigned)(rows[i].len-base-lcp);
+        const byte *s = tail ? rows[i].key+base+lcp : NULL;
+        if (pair) {
+            *p++ = pairCode(s);
+        } else if (width) {
+            memcpy(p,s,width);
+            p += width;
+        } else {
+            p = emit(p,lcp,s,tail);
+        }
+    }
+    assert((size_t)(p-(byte *)n) == bytes);
+    if (reuse) {
+        raxNode *smaller = rax_realloc(n,bytes);
+        if (smaller) n = smaller;
+    }
+    return n;
+}
 
-        if (j == 0) {
-            /* 3a: Replace the old node with the split node. */
-            if (h->iskey) {
-                void *ndata = raxGetData(h);
-                raxSetData(splitnode,ndata);
+/* Decode into bounded local storage. A long singleton borrows its bytes
+ * from the old block until the replacement is completely constructed. */
+static void unpack(raxNode *n, Scratch *tmp, unsigned start) {
+    byte *base = leafPrefix(n), *p = base+prefixLen(n);
+    for (unsigned i = 0; i < n->size; i++) {
+        Entry *row = tmp->rows+start+i;
+        row->value = valueAt(n,i);
+        if (n->size == 1) {
+            row->key = base;
+            row->len = prefixLen(n);
+            return;
+        }
+        byte *key = tmp->keys[start+i];
+        unsigned shared = 0, tail = n->width;
+        if (!tail) p = readRecord(p,&shared,&tail);
+        size_t copied = prefixLen(n)+shared;
+        if (copied) memcpy(key,shared ? row[-1].key : base,copied);
+        if (n->pair) decodePair(key+copied,p,i);
+        else if (tail) memcpy(key+copied,p,tail);
+        row->key = key;
+        row->len = copied+tail;
+        if (!n->pair) p += tail;
+    }
+}
+
+typedef struct {
+    byte *record;
+    unsigned matched;
+} Hint;
+
+/* Lower bound without expanding the front-coded stream. After passing an
+ * entry we know exactly how many bytes matched. A longer shared prefix
+ * preserves that comparison, and a shorter one passes the search key. */
+static inline unsigned lowerBound(raxNode *n, const byte *s, size_t len,
+                                  int *exact, Hint *hint) {
+    *exact = 0;
+    byte *p = leafPrefix(n);
+    size_t base = prefixLen(n);
+    if (base) {
+        size_t min = base < len ? base : len;
+        int cmp = min ? memcmp(p,s,min) : 0;
+        if (cmp < 0) return n->size;
+        if (cmp > 0 || len < base) return 0;
+        p += base;
+        s += base;
+        len -= base;
+    }
+    if (n->size == 1) {
+        *exact = !len;
+        return len != 0;
+    }
+    if (hint) hint->record = p;
+    if (n->width) {
+        unsigned lo = 0, hi = n->size, width = n->width;
+        if (n->pair) {
+            if (hint && (len != 2 || pairBase(s) != *p)) hint->record = NULL;
+            while (lo < hi) {
+                unsigned mid = (hi+lo)/2;
+                byte key[2];
+                decodePair(key,p,mid);
+                int c = compare(key,2,s,len);
+                if (!c) { *exact = 1; return mid; }
+                if (c < 0) lo = mid+1;
+                else hi = mid;
             }
-            memcpy(parentlink,&splitnode,sizeof(splitnode));
-        } else {
-            /* 3b: Trim the compressed node. */
-            trimmed->size = j;
-            memcpy(trimmed->data,h->data,j);
-            trimmed->iscompr = j > 1 ? 1 : 0;
-            trimmed->iskey = h->iskey;
-            trimmed->isnull = h->isnull;
-            if (h->iskey && !h->isnull) {
-                void *ndata = raxGetData(h);
-                raxSetData(trimmed,ndata);
+            return lo;
+        }
+        if (width == 2 && len == 2) {
+            unsigned target = (s[0]<<8) | s[1];
+            while (lo < hi) {
+                unsigned mid = (hi+lo)/2;
+                unsigned word = (p[2*mid]<<8) | p[2*mid+1];
+                if (word == target) { *exact = 1; return mid; }
+                if (word < target) lo = mid+1;
+                else hi = mid;
             }
-            raxNode **cp = raxNodeLastChildPtr(trimmed);
-            memcpy(cp,&splitnode,sizeof(splitnode));
-            memcpy(parentlink,&trimmed,sizeof(trimmed));
-            parentlink = cp; /* Set parentlink to splitnode parent. */
-            rax->numnodes++;
+            return lo;
         }
+        while (lo < hi) {
+            unsigned mid = (hi+lo)/2;
+            int c = compare(p+mid*width,width,s,len);
+            if (!c) { *exact = 1; return mid; }
+            if (c < 0) lo = mid+1;
+            else hi = mid;
+        }
+        return lo;
+    }
+    size_t matched = 0;
+    unsigned i = 0;
+    for (; i < n->size; i++) {
+        byte *record = p;
+        unsigned previous = (unsigned)matched;
+        unsigned shared, tail;
+        p = readRecord(p,&shared,&tail);
+        if (shared < matched) {
+            p = record;
+            break;
+        }
+        if (shared == matched) {
+            unsigned j = 0;
+            while (j < tail && matched < len && p[j] == s[matched]) {
+                j++;
+                matched++;
+            }
+            if (matched == len || (j < tail && p[j] > s[matched])) {
+                *exact = matched == len && j == tail;
+                p = record;
+                matched = previous;
+                break;
+            }
+        }
+        p += tail;
+    }
+    if (hint) {
+        hint->record = p;
+        hint->matched = (unsigned)matched;
+    }
+    return i;
+}
 
-        /* 4: Create the postfix node: what remains of the original
-         * compressed node after the split. */
-        if (postfixlen) {
-            /* 4a: create a postfix node. */
-            postfix->iskey = 0;
-            postfix->isnull = 0;
-            postfix->size = postfixlen;
-            postfix->iscompr = postfixlen > 1;
-            memcpy(postfix->data,h->data+j+1,postfixlen);
-            raxNode **cp = raxNodeLastChildPtr(postfix);
-            memcpy(cp,&next,sizeof(next));
-            rax->numnodes++;
+/* Equality does not need an insertion point. Search compact pairs as
+ * bytes, and narrow fixed strides by their leading byte before comparing
+ * full suffixes. For front coding, track the matched prefix as for lower
+ * bound, with a single comparison for the likely exact tail. */
+static inline void *findInLeaf(raxNode *n, const byte *s, size_t len) {
+    size_t base = prefixLen(n);
+    unsigned width = n->width;
+    if (len < base || (width && len-base != width)) return raxNotFound;
+    byte *p = leafPrefix(n);
+    if (base) {
+        if (base == 1 ? *p != *s : memcmp(p,s,base)) return raxNotFound;
+        p += base;
+        s += base;
+        len -= base;
+    }
+    unsigned count = n->size;
+    if (count <= 1) return count && !len ? valueAt(n,0) : raxNotFound;
+    if (n->pair) {
+        if (pairBase(s) != *p++) return raxNotFound;
+        byte *match = memchr(p,pairCode(s),count);
+        return match ? valueAt(n,(unsigned)(match-p)) : raxNotFound;
+    }
+    if (width) {
+        /* Upper-bound the first byte without a data-dependent branch at
+         * each probe. Equal first bytes form one contiguous run. */
+        unsigned lo = 0, span = count;
+        while (span > 1) {
+            unsigned half = span/2;
+            unsigned probe = lo+half;
+            lo = p[probe*width] <= s[0] ? probe : lo;
+            span -= half;
+        }
+        for (;;) {
+            byte *key = p+lo*width;
+            if (*key != *s) break;
+            if (!memcmp(key,s,width)) return valueAt(n,lo);
+            if (!lo) break;
+            lo--;
+        }
+        return raxNotFound;
+    }
+    unsigned matched = 0;
+    for (unsigned i = 0; i < count; i++) {
+        unsigned shared, tail;
+        p = readRecord(p,&shared,&tail);
+        if (shared < matched) break;
+        if (shared == matched) {
+            if (!tail) {
+                if (!len) return valueAt(n,i);
+            } else if (matched == len || *p > s[matched]) {
+                break;
+            } else if (*p == s[matched]) {
+                if (len-matched == tail && !memcmp(p,s+matched,tail))
+                    return valueAt(n,i);
+                unsigned j = 1;
+                matched++;
+                while (j < tail && matched < len && p[j] == s[matched]) {
+                    j++;
+                    matched++;
+                }
+                if (matched == len || (j < tail && p[j] > s[matched])) break;
+            }
+        }
+        p += tail;
+    }
+    return raxNotFound;
+}
+
+void *raxFind(rax *rt, unsigned char *s, size_t len) {
+    raxNode *n = rt->head;
+    while (n->kind == BRANCH) {
+        size_t d = prefixLen(n);
+        if (d && (len < d || (d == 1 ? *branchPrefix(n) != *s :
+                             memcmp(branchPrefix(n),s,d)))) return raxNotFound;
+        n = children(n)[route(n,s,len)];
+        if (d) { s += d; len -= d; }
+    }
+    return findInLeaf(n,s,len);
+}
+
+rax *raxNew(void) {
+    rax *rt = rax_malloc(sizeof(*rt));
+    if (rt) {
+        rt->head = pack(NULL,0,NULL);
+        if (rt->head) {
+            rt->numele = 0;
+            rt->numnodes = 1;
+            return rt;
+        }
+        rax_free(rt);
+    }
+    errno = ENOMEM;
+    return NULL;
+}
+
+uint64_t raxSize(rax *rt) {
+    return rt->numele;
+}
+
+/* Destructive postorder. The branch's remaining count doubles as its
+ * traversal position, so freeing deep prefix chains cannot run out of stack. */
+static void releaseTree(raxNode *n, void (*cb)(void *)) {
+    raxNode *parent = NULL;
+    while (n) {
+        if (n->kind == BRANCH && n->size) {
+            parent = n;
+            n = children(n)[--n->size];
+            continue;
+        }
+        if (n->kind == BRANCH) parent = parentOf(n);
+        else if (cb) {
+            for (unsigned i = 0; i < n->size; i++) {
+                void *value = valueAt(n,i);
+                if (value) cb(value);
+            }
+        }
+        rax_free(n);
+        n = parent;
+    }
+}
+
+void raxFreeWithCallback(rax *rt, void (*cb)(void *)) {
+    releaseTree(rt->head,cb);
+    rax_free(rt);
+}
+
+void raxFree(rax *rt) {
+    raxFreeWithCallback(rt,NULL);
+}
+
+/* Split on the differing byte nearest the median, never cutting through
+ * keys that have the same byte at the decision point. */
+static unsigned partitionRows(Entry *rows, unsigned count, size_t *depth) {
+    Entry *last = rows+count-1;
+    size_t d = *depth = common(rows->key,rows->len,last->key,last->len);
+    unsigned mid = count/2, lo = mid, hi = mid+1;
+    byte pivot = rows[mid].key[d];
+    while (lo && rows[lo-1].len > d && rows[lo-1].key[d] == pivot) lo--;
+    while (hi < count && rows[hi].key[d] == pivot) hi++;
+    return lo && (hi == count || count-lo <= hi) ? lo : hi;
+}
+
+static void consume(Entry *rows, unsigned count, size_t depth) {
+    for (unsigned i = 0; i < count; i++) {
+        rows[i].key += depth;
+        rows[i].len -= depth;
+    }
+}
+
+/* A long key can land inside a short-key block. Peel off sibling ranges
+ * until the remaining suffix fits the scratch space or stands alone.
+ * The old leaf stays live (and owns any borrowed singleton) throughout. */
+static raxNode *isolateLong(Entry *rows, unsigned count, unsigned pos,
+                            unsigned *nodes) {
+    struct Part {
+        Entry *rows;
+        unsigned count;
+        const byte *right;
+        size_t depth;
+        int left;
+    } parts[BLOCK_KEYS];
+    unsigned levels = 0;
+    while (count > 1 && (rows[pos].len > SHORT_KEY || count > BLOCK_KEYS)) {
+        struct Part *part = parts+levels++;
+        unsigned cut = partitionRows(rows,count,&part->depth);
+        part->right = rows[cut].key;
+        consume(rows,count,part->depth);
+        part->left = pos >= cut;
+        if (part->left) {
+            part->rows = rows;
+            part->count = cut;
+            pos -= cut;
+            rows += cut;
+            count -= cut;
         } else {
-            /* 4b: just use next as postfix node. */
-            postfix = next;
+            part->rows = rows+cut;
+            part->count = count-cut;
+            count = cut;
         }
+    }
+    rax privateTree;
+    privateTree.head = pack(rows,count,NULL);
+    if (!privateTree.head) return NULL;
+    privateTree.numnodes = 1;
+    while (levels) {
+        struct Part *part = parts+--levels;
+        raxNode *sibling = pack(part->rows,part->count,NULL);
+        raxNode *subtree = privateTree.head;
+        if (!sibling || !split(&privateTree,NULL,0,part->depth,part->right,
+                               part->left ? sibling : subtree,
+                               part->left ? subtree : sibling)) {
+            if (sibling) rax_free(sibling);
+            releaseTree(subtree,NULL);
+            return NULL;
+        }
+    }
+    *nodes = (unsigned)privateTree.numnodes;
+    return privateTree.head;
+}
 
-        /* 5: Set splitnode first child as the postfix node. */
-        raxNode **splitchild = raxNodeLastChildPtr(splitnode);
-        memcpy(splitchild,&postfix,sizeof(postfix));
+/* The common case needs only two copies of untouched stream spans.
+ * Inserting a key changes at most the following entry's LCP. Its new
+ * LCP cannot be smaller, since the new key lies between the neighbors. */
+static raxNode *spliceEntry(raxNode *n, Entry *e, unsigned pos, Hint *hint) {
+    byte *base = leafPrefix(n);
+    byte *start = base+prefixLen(n);
+    byte *end = start+n->encoded;
+    const byte *suffix = e->key+prefixLen(n);
+    unsigned length = (unsigned)(e->len-prefixLen(n));
+    byte buf[2*(SHORT_KEY+3)];
+    byte *before, *after, *out = buf;
+    if (n->pair) {
+        before = after = start+1+pos;
+        *out++ = pairCode(suffix);
+    } else if (n->width) {
+        before = after = start+pos*n->width;
+        memcpy(out,suffix,length);
+        out += length;
+    } else {
+        before = after = hint->record;
+        unsigned matched = hint->matched;
+        out = emit(out,matched,suffix+matched,length-matched);
+        if (before < end) {
+            unsigned shared, tail;
+            byte *next = readRecord(before,&shared,&tail);
+            if (shared == matched) {
+                unsigned delta = (unsigned)common(suffix+shared,length-shared,next,tail);
+                if (delta) {
+                    out = emit(out,shared+delta,next+delta,tail-delta);
+                    after = next+tail;
+                }
+            }
+        }
+    }
+    size_t bytes = (size_t)(end-(byte *)n)-(after-before)+(out-buf);
+    if (n->values == DENSE) bytes += sizeof(void*);
+    raxNode *dst = rax_malloc(bytes);
+    if (!dst) return NULL;
+    *dst = *n;
+    dst->size++;
+    dst->encoded = (uint16_t)(n->encoded-(after-before)+(out-buf));
+    if (n->values == DENSE) {
+        void **vals = (void **)payload(dst);
+        void **old = (void **)payload(n);
+        memcpy(vals,old,pos*sizeof(void*));
+        vals[pos] = e->value;
+        memcpy(vals+pos+1,old+pos,(n->size-pos)*sizeof(void*));
+    }
+    byte *p = leafPrefix(dst);
+    memcpy(p,base,before-base);
+    p += before-base;
+    memcpy(p,buf,out-buf);
+    memcpy(p+(out-buf),after,end-after);
+    return dst;
+}
 
-        /* 6. Continue insertion: this will cause the splitnode to
-         * get a new child (the non common character at the currently
-         * inserted key). */
-        rax_free(h);
-        h = splitnode;
-    } else if (h->iscompr && i == len) {
-    /* ------------------------- ALGORITHM 2 --------------------------- */
-        debugf("ALGO 2: Stopped at compressed node %.*s (%p) j = %d\n",
-            h->size, h->data, (void*)h, j);
-
-        /* Allocate postfix & trimmed nodes ASAP to fail for OOM gracefully. */
-        size_t postfixlen = h->size - j;
-        size_t nodesize = sizeof(raxNode)+postfixlen+raxPadding(postfixlen)+
-                          sizeof(raxNode*);
-        if (data != NULL) nodesize += sizeof(void*);
-        raxNode *postfix = rax_malloc(nodesize);
-
-        nodesize = sizeof(raxNode)+j+raxPadding(j)+sizeof(raxNode*);
-        if (h->iskey && !h->isnull) nodesize += sizeof(void*);
-        raxNode *trimmed = rax_malloc(nodesize);
-
-        if (postfix == NULL || trimmed == NULL) {
-            rax_free(postfix);
-            rax_free(trimmed);
-            errno = ENOMEM;
+static int insert(rax *rt, byte *s, size_t len, void *value, void **old,
+                  int overwrite) {
+    raxNode *n = rt->head, *parent = NULL;
+    unsigned slot = 0;
+    if (!len) s = (byte *)""; /* Also support NULL as the empty key. */
+    while (n->kind == BRANCH) {
+        byte *prefix = branchPrefix(n);
+        size_t d = prefixLen(n);
+        if (len < d || (d && memcmp(s,prefix,d))) {
+            size_t depth = common(prefix,d,s,len);
+            int first = depth == len || s[depth] < prefix[depth];
+            Entry added = {s+depth,len-depth,value};
+            raxNode *leaf = pack(&added,1,NULL);
+            if (!leaf) goto oom;
+            raxNode *trim = n;
+            if (depth) {
+                trim = newBranch(n->size,prefix+depth,d-depth);
+                if (!trim) { rax_free(leaf); goto oom; }
+                memcpy(children(trim),children(n),n->size*sizeof(raxNode*)+n->size-1);
+            }
+            if (!split(rt,parent,slot,depth,first ? prefix : s,
+                       first ? leaf : trim,first ? trim : leaf)) {
+                if (depth) rax_free(trim);
+                rax_free(leaf);
+                goto oom;
+            }
+            if (depth) {
+                adopt(trim);
+                rax_free(n);
+            }
+            rt->numele++;
+            return 1;
+        }
+        parent = n;
+        slot = route(n,s,len);
+        n = children(n)[slot];
+        s += d;
+        len -= d;
+    }
+    Entry added = {s,len,value};
+    int exact;
+    Hint hint = {NULL,0};
+    unsigned pos = lowerBound(n,s,len,&exact,&hint);
+    if (!exact && hint.record && n->size && n->size < BLOCK_KEYS &&
+        len <= SHORT_KEY && (!n->width || len-prefixLen(n) == n->width) &&
+        (value ? n->values == DENSE : n->values == NO_VALUES)) {
+        raxNode *dst = spliceEntry(n,&added,pos,&hint);
+        if (!dst) goto oom;
+        attach(rt,parent,slot,dst);
+        rax_free(n);
+        rt->numele++;
+        return 1;
+    }
+    if (exact) {
+        void *previous = valueAt(n,pos);
+        if (old) *old = previous;
+        errno = 0;
+        if (!overwrite || value == previous) return 0;
+        if (value && previous) {
+            memcpy(valueSlot(n,pos),&value,sizeof(value));
             return 0;
         }
-
-        /* 1: Save next pointer. */
-        raxNode **childfield = raxNodeLastChildPtr(h);
-        raxNode *next;
-        memcpy(&next,childfield,sizeof(next));
-
-        /* 2: Create the postfix node. */
-        postfix->size = postfixlen;
-        postfix->iscompr = postfixlen > 1;
-        postfix->iskey = 1;
-        postfix->isnull = 0;
-        memcpy(postfix->data,h->data+j,postfixlen);
-        raxSetData(postfix,data);
-        raxNode **cp = raxNodeLastChildPtr(postfix);
-        memcpy(cp,&next,sizeof(next));
-        rax->numnodes++;
-
-        /* 3: Trim the compressed node. */
-        trimmed->size = j;
-        trimmed->iscompr = j > 1;
-        trimmed->iskey = 0;
-        trimmed->isnull = 0;
-        memcpy(trimmed->data,h->data,j);
-        memcpy(parentlink,&trimmed,sizeof(trimmed));
-        if (h->iskey) {
-            void *aux = raxGetData(h);
-            raxSetData(trimmed,aux);
-        }
-
-        /* Fix the trimmed node child pointer to point to
-         * the postfix node. */
-        cp = raxNodeLastChildPtr(trimmed);
-        memcpy(cp,&postfix,sizeof(postfix));
-
-        /* Finish! We don't need to continue with the insertion
-         * algorithm for ALGO 2. The key is already inserted. */
-        rax->numele++;
-        rax_free(h);
-        return 1; /* Key inserted. */
     }
-
-    /* We walked the radix tree as far as we could, but still there are left
-     * chars in our string. We need to insert the missing nodes. */
-    while(i < len) {
-        raxNode *child;
-
-        /* If this node is going to have a single child, and there
-         * are other characters, so that that would result in a chain
-         * of single-childed nodes, turn it into a compressed node. */
-        if (h->size == 0 && len-i > 1) {
-            debugf("Inserting compressed node\n");
-            size_t comprsize = len-i;
-            if (comprsize > RAX_NODE_MAX_SIZE)
-                comprsize = RAX_NODE_MAX_SIZE;
-            raxNode *newh = raxCompressNode(h,s+i,comprsize,&child);
-            if (newh == NULL) goto oom;
-            h = newh;
-            memcpy(parentlink,&h,sizeof(h));
-            parentlink = raxNodeLastChildPtr(h);
-            i += comprsize;
-        } else {
-            debugf("Inserting normal node\n");
-            raxNode **new_parentlink;
-            raxNode *newh = raxAddChild(h,s[i],&child,&new_parentlink);
-            if (newh == NULL) goto oom;
-            h = newh;
-            memcpy(parentlink,&h,sizeof(h));
-            parentlink = new_parentlink;
-            i++;
-        }
-        rax->numnodes++;
-        h = child;
+    Scratch tmp;
+    Entry *rows = tmp.rows;
+    unpack(n,&tmp,0);
+    unsigned count = n->size;
+    if (!exact) {
+        memmove(rows+pos+1,rows+pos,(count-pos)*sizeof(*rows));
+        count++;
     }
-    raxNode *newh = raxReallocForData(h,data);
-    if (newh == NULL) goto oom;
-    h = newh;
-    if (!h->iskey) rax->numele++;
-    raxSetData(h,data);
-    memcpy(parentlink,&h,sizeof(h));
-    return 1; /* Element inserted. */
-
+    rows[pos] = added;
+    raxNode *replacement;
+    if (count > 1 && (len > SHORT_KEY || prefixLen(n) > SHORT_KEY)) {
+        unsigned longpos = len > SHORT_KEY ? pos : 1-pos;
+        unsigned nodes;
+        replacement = isolateLong(rows,count,longpos,&nodes);
+        if (!replacement) goto oom;
+        rt->numnodes += nodes-1;
+        attach(rt,parent,slot,replacement);
+    } else if (count <= BLOCK_KEYS) {
+        replacement = pack(rows,count,NULL);
+        if (!replacement) goto oom;
+        attach(rt,parent,slot,replacement);
+    } else {
+        size_t depth;
+        unsigned cut = partitionRows(rows,count,&depth);
+        const byte *rightKey = rows[cut].key;
+        consume(rows,count,depth);
+        raxNode *left = pack(rows,cut,NULL);
+        if (!left) goto oom;
+        raxNode *right = pack(rows+cut,count-cut,NULL);
+        if (!right || !split(rt,parent,slot,depth,rightKey,left,right)) {
+            rax_free(left);
+            if (right) rax_free(right);
+            goto oom;
+        }
+    }
+    rax_free(n);
+    if (!exact) rt->numele++;
+    return !exact;
 oom:
-    /* This code path handles out of memory after part of the sub-tree was
-     * already modified. Set the node as a key, and then remove it. However we
-     * do that only if the node is a terminal node, otherwise if the OOM
-     * happened reallocating a node in the middle, we don't need to free
-     * anything. */
-    if (h->size == 0) {
-        h->isnull = 1;
-        h->iskey = 1;
-        rax->numele++; /* Compensate the next remove. */
-        assert(raxRemove(rax,s,i,NULL) != 0);
-    }
     errno = ENOMEM;
     return 0;
 }
 
-/* Overwriting insert. Just a wrapper for raxGenericInsert() that will
- * update the element if there is already one for the same key. */
-int raxInsert(rax *rax, unsigned char *s, size_t len, void *data, void **old) {
-    return raxGenericInsert(rax,s,len,data,old,1);
+int raxInsert(rax *rt, byte *s, size_t len, void *value, void **old) {
+    return insert(rt,s,len,value,old,1);
 }
 
-/* Non overwriting insert function: this if an element with the same key
- * exists, the value is not updated and the function returns 0.
- * This is a just a wrapper for raxGenericInsert(). */
-int raxTryInsert(rax *rax, unsigned char *s, size_t len, void *data, void **old) {
-    return raxGenericInsert(rax,s,len,data,old,0);
+int raxTryInsert(rax *rt, byte *s, size_t len, void *value, void **old) {
+    return insert(rt,s,len,value,old,0);
 }
 
-/* Find a key in the rax, returns raxNotFound special void pointer value
- * if the item was not found, otherwise the value associated with the
- * item is returned. */
-void *raxFind(rax *rax, unsigned char *s, size_t len) {
-    raxNode *h;
-
-    debugf("### Lookup: %.*s\n", (int)len, s);
-    int splitpos = 0;
-    size_t i = raxLowWalk(rax,s,len,&h,NULL,&splitpos,NULL);
-    if (i != len || (h->iscompr && splitpos != 0) || !h->iskey)
-        return raxNotFound;
-    return raxGetData(h);
-}
-
-/* Return the memory address where the 'parent' node stores the specified
- * 'child' pointer, so that the caller can update the pointer with another
- * one if needed. The function assumes it will find a match, otherwise the
- * operation is an undefined behavior (it will continue scanning the
- * memory without any bound checking). */
-raxNode **raxFindParentLink(raxNode *parent, raxNode *child) {
-    raxNode **cp = raxNodeFirstChildPtr(parent);
-    raxNode *c;
-    while(1) {
-        memcpy(&c,cp,sizeof(c));
-        if (c == child) break;
-        cp++;
-    }
-    return cp;
-}
-
-/* Low level child removal from node. The new node pointer (after the child
- * removal) is returned. Note that this function does not fix the pointer
- * of the parent node in its parent, so this task is up to the caller.
- * The function never fails for out of memory. */
-raxNode *raxRemoveChild(raxNode *parent, raxNode *child) {
-    debugnode("raxRemoveChild before", parent);
-    /* If parent is a compressed node (having a single child, as for definition
-     * of the data structure), the removal of the child consists into turning
-     * it into a normal node without children. */
-    if (parent->iscompr) {
-        void *data = NULL;
-        if (parent->iskey) data = raxGetData(parent);
-        parent->isnull = 0;
-        parent->iscompr = 0;
-        parent->size = 0;
-        if (parent->iskey) raxSetData(parent,data);
-        debugnode("raxRemoveChild after", parent);
-        return parent;
-    }
-
-    /* Otherwise we need to scan for the child pointer and memmove()
-     * accordingly.
-     *
-     * 1. To start we seek the first element in both the children
-     *    pointers and edge bytes in the node. */
-    raxNode **cp = raxNodeFirstChildPtr(parent);
-    raxNode **c = cp;
-    unsigned char *e = parent->data;
-
-    /* 2. Search the child pointer to remove inside the array of children
-     *    pointers. */
-    while(1) {
-        raxNode *aux;
-        memcpy(&aux,c,sizeof(aux));
-        if (aux == child) break;
-        c++;
-        e++;
-    }
-
-    /* 3. Remove the edge and the pointer by memmoving the remaining children
-     *    pointer and edge bytes one position before. */
-    int taillen = parent->size - (e - parent->data) - 1;
-    debugf("raxRemoveChild tail len: %d\n", taillen);
-    memmove(e,e+1,taillen);
-
-    /* Compute the shift, that is the amount of bytes we should move our
-     * child pointers to the left, since the removal of one edge character
-     * and the corresponding padding change, may change the layout.
-     * We just check if in the old version of the node there was at the
-     * end just a single byte and all padding: in that case removing one char
-     * will remove a whole sizeof(void*) word. */
-    size_t shift = ((parent->size+4) % sizeof(void*)) == 1 ? sizeof(void*) : 0;
-
-    /* Move the children pointers before the deletion point. */
-    if (shift)
-        memmove(((char*)cp)-shift,cp,(parent->size-taillen-1)*sizeof(raxNode**));
-
-    /* Move the remaining "tail" pointers at the right position as well. */
-    size_t valuelen = (parent->iskey && !parent->isnull) ? sizeof(void*) : 0;
-    memmove(((char*)c)-shift,c+1,taillen*sizeof(raxNode**)+valuelen);
-
-    /* 4. Update size. */
-    parent->size--;
-
-    /* realloc the node according to the theoretical memory usage, to free
-     * data if we are over-allocating right now. */
-    raxNode *newnode = rax_realloc(parent,raxNodeCurrentLength(parent));
-    if (newnode) {
-        debugnode("raxRemoveChild after", newnode);
-    }
-    /* Note: if rax_realloc() fails we just return the old address, which
-     * is valid. */
-    return newnode ? newnode : parent;
-}
-
-/* Remove the specified item. Returns 1 if the item was found and
- * deleted, 0 otherwise. */
-int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
-    raxNode *h;
-    raxStack ts;
-
-    debugf("### Delete: %.*s\n", (int)len, s);
-    raxStackInit(&ts);
-    int splitpos = 0;
-    size_t i = raxLowWalk(rax,s,len,&h,NULL,&splitpos,&ts);
-    if (i != len || (h->iscompr && splitpos != 0) || !h->iskey) {
-        raxStackFree(&ts);
-        return 0;
-    }
-    if (old) *old = raxGetData(h);
-    h->iskey = 0;
-    rax->numele--;
-
-    /* If this node has no children, the deletion needs to reclaim the
-     * no longer used nodes. This is an iterative process that needs to
-     * walk the three upward, deleting all the nodes with just one child
-     * that are not keys, until the head of the rax is reached or the first
-     * node with more than one child is found. */
-
-    int trycompress = 0; /* Will be set to 1 if we should try to optimize the
-                            tree resulting from the deletion. */
-
-    if (h->size == 0) {
-        debugf("Key deleted in node without children. Cleanup needed.\n");
-        raxNode *child = NULL;
-        while(h != rax->head) {
-            child = h;
-            debugf("Freeing child %p [%.*s] key:%d\n", (void*)child,
-                (int)child->size, (char*)child->data, child->iskey);
-            rax_free(child);
-            rax->numnodes--;
-            h = raxStackPop(&ts);
-             /* If this node has more then one child, or actually holds
-              * a key, stop here. */
-            if (h->iskey || (!h->iscompr && h->size != 1)) break;
-        }
-        if (child) {
-            debugf("Unlinking child %p from parent %p\n",
-                (void*)child, (void*)h);
-            raxNode *new = raxRemoveChild(h,child);
-            if (new != h) {
-                raxNode *parent = raxStackPeek(&ts);
-                raxNode **parentlink;
-                if (parent == NULL) {
-                    parentlink = &rax->head;
-                } else {
-                    parentlink = raxFindParentLink(parent,h);
-                }
-                memcpy(parentlink,&new,sizeof(new));
-            }
-
-            /* If after the removal the node has just a single child
-             * and is not a key, we need to try to compress it. */
-            if (new->size == 1 && new->iskey == 0) {
-                trycompress = 1;
-                h = new;
-            }
-        }
-    } else if (h->size == 1) {
-        /* If the node had just one child, after the removal of the key
-         * further compression with adjacent nodes is pontentially possible. */
-        trycompress = 1;
-    }
-
-    /* Don't try node compression if our nodes pointers stack is not
-     * complete because of OOM while executing raxLowWalk() */
-    if (trycompress && ts.oom) trycompress = 0;
-
-    /* Recompression: if trycompress is true, 'h' points to a radix tree node
-     * that changed in a way that could allow to compress nodes in this
-     * sub-branch. Compressed nodes represent chains of nodes that are not
-     * keys and have a single child, so there are two deletion events that
-     * may alter the tree so that further compression is needed:
-     *
-     * 1) A node with a single child was a key and now no longer is a key.
-     * 2) A node with two children now has just one child.
-     *
-     * We try to navigate upward till there are other nodes that can be
-     * compressed, when we reach the upper node which is not a key and has
-     * a single child, we scan the chain of children to collect the
-     * compressable part of the tree, and replace the current node with the
-     * new one, fixing the child pointer to reference the first non
-     * compressable node.
-     *
-     * Example of case "1". A tree stores the keys "FOO" = 1 and
-     * "FOOBAR" = 2:
-     *
-     *
-     * "FOO" -> "BAR" -> [] (2)
-     *           (1)
-     *
-     * After the removal of "FOO" the tree can be compressed as:
-     *
-     * "FOOBAR" -> [] (2)
-     *
-     *
-     * Example of case "2". A tree stores the keys "FOOBAR" = 1 and
-     * "FOOTER" = 2:
-     *
-     *          |B| -> "AR" -> [] (1)
-     * "FOO" -> |-|
-     *          |T| -> "ER" -> [] (2)
-     *
-     * After the removal of "FOOTER" the resulting tree is:
-     *
-     * "FOO" -> |B| -> "AR" -> [] (1)
-     *
-     * That can be compressed into:
-     *
-     * "FOOBAR" -> [] (1)
-     */
-    if (trycompress) {
-        debugf("After removing %.*s:\n", (int)len, s);
-        debugnode("Compression may be needed",h);
-        debugf("Seek start node\n");
-
-        /* Try to reach the upper node that is compressible.
-         * At the end of the loop 'h' will point to the first node we
-         * can try to compress and 'parent' to its parent. */
-        raxNode *parent;
-        while(1) {
-            parent = raxStackPop(&ts);
-            if (!parent || parent->iskey ||
-                (!parent->iscompr && parent->size != 1)) break;
-            h = parent;
-            debugnode("Going up to",h);
-        }
-        raxNode *start = h; /* Compression starting node. */
-
-        /* Scan chain of nodes we can compress. */
-        size_t comprsize = h->size;
-        int nodes = 1;
-        while(h->size != 0) {
-            raxNode **cp = raxNodeLastChildPtr(h);
-            memcpy(&h,cp,sizeof(h));
-            if (h->iskey || (!h->iscompr && h->size != 1)) break;
-            /* Stop here if going to the next node would result into
-             * a compressed node larger than h->size can hold. */
-            if (comprsize + h->size > RAX_NODE_MAX_SIZE) break;
-            nodes++;
-            comprsize += h->size;
-        }
-        if (nodes > 1) {
-            /* If we can compress, create the new node and populate it. */
-            size_t nodesize =
-                sizeof(raxNode)+comprsize+raxPadding(comprsize)+sizeof(raxNode*);
-            raxNode *new = rax_malloc(nodesize);
-            /* An out of memory here just means we cannot optimize this
-             * node, but the tree is left in a consistent state. */
-            if (new == NULL) {
-                raxStackFree(&ts);
-                return 1;
-            }
-            new->iskey = 0;
-            new->isnull = 0;
-            new->iscompr = 1;
-            new->size = comprsize;
-            rax->numnodes++;
-
-            /* Scan again, this time to populate the new node content and
-             * to fix the new node child pointer. At the same time we free
-             * all the nodes that we'll no longer use. */
-            comprsize = 0;
-            h = start;
-            while(h->size != 0) {
-                memcpy(new->data+comprsize,h->data,h->size);
-                comprsize += h->size;
-                raxNode **cp = raxNodeLastChildPtr(h);
-                raxNode *tofree = h;
-                memcpy(&h,cp,sizeof(h));
-                rax_free(tofree); rax->numnodes--;
-                if (h->iskey || (!h->iscompr && h->size != 1)) break;
-            }
-            debugnode("New node",new);
-
-            /* Now 'h' points to the first node that we still need to use,
-             * so our new node child pointer will point to it. */
-            raxNode **cp = raxNodeLastChildPtr(new);
-            memcpy(cp,&h,sizeof(h));
-
-            /* Fix parent link. */
-            if (parent) {
-                raxNode **parentlink = raxFindParentLink(parent,start);
-                memcpy(parentlink,&new,sizeof(new));
+/* Fuse the last child with its parent when the new suffixes still fit.
+ * If allocation fails, or a multi-key block would exceed the scratch
+ * limit, a unary branch keeps the shared bytes without allocating. */
+static raxNode *prepend(raxNode *branch, raxNode *child) {
+    size_t d = prefixLen(branch), len = prefixLen(child);
+    if (!d) return child;
+    size_t total = d+len;
+    raxNode *n;
+    if (child->kind == BRANCH) {
+        n = newBranch(child->size,NULL,total);
+        if (!n) return NULL;
+        memcpy(children(n),children(child),child->size*sizeof(raxNode*)+child->size-1);
+        memcpy(branchPrefix(n),branchPrefix(branch),d);
+        memcpy(branchPrefix(n)+d,branchPrefix(child),len);
+        adopt(n);
+    } else {
+        byte *base = leafPrefix(child);
+        size_t values = (size_t)(base-payload(child));
+        if (child->size > 1) {
+            if (total > SHORT_KEY) return NULL;
+            if (child->width) {
+                if (total+child->width > SHORT_KEY) return NULL;
             } else {
-                rax->head = new;
+                byte *p = base+len;
+                for (unsigned i = 0; i < child->size; i++) {
+                    unsigned shared, tail;
+                    p = readRecord(p,&shared,&tail);
+                    if (total+shared+tail > SHORT_KEY) return NULL;
+                    p += tail;
+                }
             }
+        }
+        n = rax_malloc(sizeof(*n)+extension(total)+values+total+child->encoded);
+        if (!n) return NULL;
+        *n = *child;
+        setPrefix(n,total);
+        n->iscompr = 1;
+        memcpy(payload(n),payload(child),values);
+        memcpy(payload(n)+values,branchPrefix(branch),d);
+        memcpy(payload(n)+values+d,base,len+child->encoded);
+    }
+    rax_free(child);
+    return n;
+}
 
-            debugf("Compressed %d nodes, %d total bytes\n",
-                nodes, (int)comprsize);
+/* Remove a child and its pivot. The surviving side takes over its range. */
+static void dropChild(rax *rt, raxNode *n, unsigned slot) {
+    rt->numnodes--;
+    while (n->size == 1) {
+        raxNode *parent = parentOf(n);
+        if (!parent) {
+            memset(n,0,sizeof(*n)); /* Empty root even under persistent OOM. */
+            raxNode *empty = rax_realloc(n,sizeof(*n));
+            if (empty) rt->head = empty;
+            return;
+        }
+        slot = childIndex(parent,n);
+        rax_free(n);
+        rt->numnodes--;
+        n = parent;
+    }
+    raxNode *parent = parentOf(n);
+    unsigned index = parent ? childIndex(parent,n) : 0;
+    if (n->size == 2) {
+        raxNode *only = prepend(n,children(n)[1-slot]);
+        if (only) {
+            attach(rt,parent,index,only);
+            rax_free(n);
+            rt->numnodes--;
+            return;
         }
     }
-    raxStackFree(&ts);
+    byte *p = bounds(n);
+    unsigned pivot = slot ? slot-1 : 0;
+    memmove(children(n)+slot,children(n)+slot+1,(n->size-slot-1)*sizeof(raxNode*));
+    memmove(p+pivot,p+pivot+1,n->size-2-pivot+prefixLen(n));
+    n->size--;
+    memmove(bounds(n),p,n->size-1+prefixLen(n));
+    size_t bytes = (size_t)(branchPrefix(n)-(byte *)n)+prefixLen(n);
+    raxNode *smaller = rax_realloc(n,bytes);
+    if (smaller) {
+        attach(rt,parent,index,smaller);
+        adopt(smaller);
+    }
+}
+
+int raxRemove(rax *rt, byte *s, size_t len, void **old) {
+    raxNode *parent = NULL, *n = rt->head;
+    unsigned slot = 0;
+    while (n->kind == BRANCH) {
+        size_t d = prefixLen(n);
+        if (d && (len < d || memcmp(branchPrefix(n),s,d))) return 0;
+        parent = n;
+        slot = route(n,s,len);
+        n = children(n)[slot];
+        if (d) { s += d; len -= d; }
+    }
+    int exact;
+    unsigned pos = lowerBound(n,s,len,&exact,NULL);
+    if (!exact) return 0;
+    if (old) *old = valueAt(n,pos);
+    rt->numele--;
+    if (n->size == 1 && parent) {
+        rax_free(n);
+        dropChild(rt,parent,slot);
+        return 1;
+    }
+    Scratch tmp;
+    unsigned count = n->size-1;
+    /* Leave headroom for the next insert to avoid oscillating at capacity.
+     * Decode a candidate pair in key order, keeping the surviving rows of
+     * n contiguous so a failed merge needs no second decode. */
+    raxNode *sibling = NULL;
+    unsigned start = 0, first = slot;
+    if (parent && count <= BLOCK_KEYS/2) {
+        for (unsigned side = 0; side < 2; side++) {
+            if ((!side && !slot) || (side && slot+1 == parent->size)) continue;
+            unsigned other = side ? slot+1 : slot-1;
+            raxNode *sib = children(parent)[other];
+            if (sib->kind != LEAF || prefixLen(sib) > SHORT_KEY ||
+                count+sib->size > BLOCK_KEYS*7/8) continue;
+            sibling = sib;
+            if (!side) {
+                start = sib->size;
+                first = other;
+            }
+            unpack(sib,&tmp,side ? n->size : 0);
+            break;
+        }
+    }
+    unpack(n,&tmp,start);
+    Entry *rows = tmp.rows+start;
+    unsigned after = count-pos;
+    if (sibling && !start) after += sibling->size;
+    memmove(rows+pos,rows+pos+1,after*sizeof(Entry));
+    if (sibling) {
+        raxNode *merged = pack(tmp.rows,count+sibling->size,NULL);
+        if (merged) {
+            children(parent)[first] = merged;
+            rax_free(n);
+            rax_free(sibling);
+            dropChild(rt,parent,first+1);
+            return 1;
+        }
+    }
+    attach(rt,parent,slot,pack(rows,count,n));
     return 1;
 }
 
-/* This is the core of raxFree(): performs a depth-first scan of the
- * tree and releases all the nodes found. */
-void raxRecursiveFree(rax *rax, raxNode *n, void (*free_callback)(void*)) {
-    debugnode("free traversing",n);
-    int numchildren = n->iscompr ? 1 : n->size;
-    raxNode **cp = raxNodeLastChildPtr(n);
-    while(numchildren--) {
-        raxNode *child;
-        memcpy(&child,cp,sizeof(child));
-        raxRecursiveFree(rax,child,free_callback);
-        cp--;
-    }
-    debugnode("free depth-first",n);
-    if (free_callback && n->iskey && !n->isnull)
-        free_callback(raxGetData(n));
-    rax_free(n);
-    rax->numnodes--;
-}
-
-/* Free a whole radix tree, calling the specified callback in order to
- * free the auxiliary data. */
-void raxFreeWithCallback(rax *rax, void (*free_callback)(void*)) {
-    raxRecursiveFree(rax,rax->head,free_callback);
-    assert(rax->numnodes == 0);
-    rax_free(rax);
-}
-
-/* Free a whole radix tree. */
-void raxFree(rax *rax) {
-    raxFreeWithCallback(rax,NULL);
-}
-
-/* ------------------------------- Iterator --------------------------------- */
-
-/* Initialize a Rax iterator. This call should be performed a single time
- * to initialize the iterator, and must be followed by a raxSeek() call,
- * otherwise the raxPrev()/raxNext() functions will just return EOF. */
 void raxStart(raxIterator *it, rax *rt) {
-    it->flags = RAX_ITER_EOF; /* No crash if the iterator is not seeked. */
+    memset(it,0,sizeof(*it));
+    it->flags = RAX_ITER_EOF;
     it->rt = rt;
-    it->key_len = 0;
     it->key = it->key_static_string;
-    it->key_max = RAX_ITER_STATIC_LEN;
-    it->data = NULL;
-    it->node_cb = NULL;
-    raxStackInit(&it->stack);
+    it->key_max = sizeof(it->key_static_string);
+    it->cursor.kind = CURSOR;
+    it->cursor.iskey = 1;
+    it->cursor.size = 1;
 }
 
-/* Append characters at the current key string of the iterator 'it'. This
- * is a low level function used to implement the iterator, not callable by
- * the user. Returns 0 on out of memory, otherwise 1 is returned. */
-int raxIteratorAddChars(raxIterator *it, unsigned char *s, size_t len) {
-    if (it->key_max < it->key_len+len) {
-        unsigned char *old = (it->key == it->key_static_string) ? NULL :
-                                                                  it->key;
-        size_t new_max = (it->key_len+len)*2;
-        it->key = rax_realloc(old,new_max);
-        if (it->key == NULL) {
-            it->key = (!old) ? it->key_static_string : old;
-            errno = ENOMEM;
-            return 0;
-        }
-        if (old == NULL) memcpy(it->key,it->key_static_string,it->key_len);
-        it->key_max = new_max;
-    }
-    /* Use memmove since there could be an overlap between 's' and
-     * it->key when we use the current key in order to re-seek. */
-    memmove(it->key+it->key_len,s,len);
-    it->key_len += len;
-    return 1;
-}
-
-/* Remove the specified number of chars from the right of the current
- * iterator key. */
-void raxIteratorDelChars(raxIterator *it, size_t count) {
-    it->key_len -= count;
-}
-
-/* Do an iteration step towards the next element. At the end of the step the
- * iterator key will represent the (new) current key. If it is not possible
- * to step in the specified direction since there are no longer elements, the
- * iterator is flagged with RAX_ITER_EOF.
- *
- * If 'noup' is true the function starts directly scanning for the next
- * lexicographically smaller children, and the current node is already assumed
- * to be the parent of the last key node, so the first operation to go back to
- * the parent will be skipped. This option is used by raxSeek() when
- * implementing seeking a non existing element with the ">" or "<" options:
- * the starting node is not a key in that particular case, so we start the scan
- * from a node that does not represent the key set.
- *
- * The function returns 1 on success or 0 on out of memory. */
-int raxIteratorNextStep(raxIterator *it, int noup) {
-    if (it->flags & RAX_ITER_EOF) {
-        return 1;
-    } else if (it->flags & RAX_ITER_JUST_SEEKED) {
-        it->flags &= ~RAX_ITER_JUST_SEEKED;
-        return 1;
-    }
-
-    /* Save key len, stack items and the node where we are currently
-     * so that on iterator EOF we can restore the current key and state. */
-    size_t orig_key_len = it->key_len;
-    size_t orig_stack_items = it->stack.items;
-    raxNode *orig_node = it->node;
-
-    while(1) {
-        int children = it->node->iscompr ? 1 : it->node->size;
-        if (!noup && children) {
-            debugf("GO DEEPER\n");
-            /* Seek the lexicographically smaller key in this subtree, which
-             * is the first one found always going torwards the first child
-             * of every successive node. */
-            if (!raxStackPush(&it->stack,it->node)) return 0;
-            raxNode **cp = raxNodeFirstChildPtr(it->node);
-            if (!raxIteratorAddChars(it,it->node->data,
-                it->node->iscompr ? it->node->size : 1)) return 0;
-            memcpy(&it->node,cp,sizeof(it->node));
-            /* Call the node callback if any, and replace the node pointer
-             * if the callback returns true. */
-            if (it->node_cb && it->node_cb(&it->node))
-                memcpy(cp,&it->node,sizeof(it->node));
-            /* For "next" step, stop every time we find a key along the
-             * way, since the key is lexicograhically smaller compared to
-             * what follows in the sub-children. */
-            if (it->node->iskey) {
-                it->data = raxGetData(it->node);
-                return 1;
-            }
-        } else {
-            /* If we finished exporing the previous sub-tree, switch to the
-             * new one: go upper until a node is found where there are
-             * children representing keys lexicographically greater than the
-             * current key. */
-            while(1) {
-                int old_noup = noup;
-
-                /* Already on head? Can't go up, iteration finished. */
-                if (!noup && it->node == it->rt->head) {
-                    it->flags |= RAX_ITER_EOF;
-                    it->stack.items = orig_stack_items;
-                    it->key_len = orig_key_len;
-                    it->node = orig_node;
-                    return 1;
-                }
-                /* If there are no children at the current node, try parent's
-                 * next child. */
-                unsigned char prevchild = it->key[it->key_len-1];
-                if (!noup) {
-                    it->node = raxStackPop(&it->stack);
-                } else {
-                    noup = 0;
-                }
-                /* Adjust the current key to represent the node we are
-                 * at. */
-                int todel = it->node->iscompr ? it->node->size : 1;
-                raxIteratorDelChars(it,todel);
-
-                /* Try visiting the next child if there was at least one
-                 * additional child. */
-                if (!it->node->iscompr && it->node->size > (old_noup ? 0 : 1)) {
-                    raxNode **cp = raxNodeFirstChildPtr(it->node);
-                    int i = 0;
-                    while (i < it->node->size) {
-                        debugf("SCAN NEXT %c\n", it->node->data[i]);
-                        if (it->node->data[i] > prevchild) break;
-                        i++;
-                        cp++;
-                    }
-                    if (i != it->node->size) {
-                        debugf("SCAN found a new node\n");
-                        raxIteratorAddChars(it,it->node->data+i,1);
-                        if (!raxStackPush(&it->stack,it->node)) return 0;
-                        memcpy(&it->node,cp,sizeof(it->node));
-                        /* Call the node callback if any, and replace the node
-                         * pointer if the callback returns true. */
-                        if (it->node_cb && it->node_cb(&it->node))
-                            memcpy(cp,&it->node,sizeof(it->node));
-                        if (it->node->iskey) {
-                            it->data = raxGetData(it->node);
-                            return 1;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* Seek the greatest key in the subtree at the current node. Return 0 on
- * out of memory, otherwise 1. This is an helper function for different
- * iteration functions below. */
-int raxSeekGreatest(raxIterator *it) {
-    while(it->node->size) {
-        if (it->node->iscompr) {
-            if (!raxIteratorAddChars(it,it->node->data,
-                it->node->size)) return 0;
-        } else {
-            if (!raxIteratorAddChars(it,it->node->data+it->node->size-1,1))
-                return 0;
-        }
-        raxNode **cp = raxNodeLastChildPtr(it->node);
-        if (!raxStackPush(&it->stack,it->node)) return 0;
-        memcpy(&it->node,cp,sizeof(it->node));
-    }
-    return 1;
-}
-
-/* Like raxIteratorNextStep() but implements an iteration step moving
- * to the lexicographically previous element. The 'noup' option has a similar
- * effect to the one of raxIteratorNextStep(). */
-int raxIteratorPrevStep(raxIterator *it, int noup) {
-    if (it->flags & RAX_ITER_EOF) {
-        return 1;
-    } else if (it->flags & RAX_ITER_JUST_SEEKED) {
-        it->flags &= ~RAX_ITER_JUST_SEEKED;
-        return 1;
-    }
-
-    /* Save key len, stack items and the node where we are currently
-     * so that on iterator EOF we can restore the current key and state. */
-    size_t orig_key_len = it->key_len;
-    size_t orig_stack_items = it->stack.items;
-    raxNode *orig_node = it->node;
-
-    while(1) {
-        int old_noup = noup;
-
-        /* Already on head? Can't go up, iteration finished. */
-        if (!noup && it->node == it->rt->head) {
-            it->flags |= RAX_ITER_EOF;
-            it->stack.items = orig_stack_items;
-            it->key_len = orig_key_len;
-            it->node = orig_node;
-            return 1;
-        }
-
-        unsigned char prevchild = it->key[it->key_len-1];
-        if (!noup) {
-            it->node = raxStackPop(&it->stack);
-        } else {
-            noup = 0;
-        }
-
-        /* Adjust the current key to represent the node we are
-         * at. */
-        int todel = it->node->iscompr ? it->node->size : 1;
-        raxIteratorDelChars(it,todel);
-
-        /* Try visiting the prev child if there is at least one
-         * child. */
-        if (!it->node->iscompr && it->node->size > (old_noup ? 0 : 1)) {
-            raxNode **cp = raxNodeLastChildPtr(it->node);
-            int i = it->node->size-1;
-            while (i >= 0) {
-                debugf("SCAN PREV %c\n", it->node->data[i]);
-                if (it->node->data[i] < prevchild) break;
-                i--;
-                cp--;
-            }
-            /* If we found a new subtree to explore in this node,
-             * go deeper following all the last children in order to
-             * find the key lexicographically greater. */
-            if (i != -1) {
-                debugf("SCAN found a new node\n");
-                /* Enter the node we just found. */
-                if (!raxIteratorAddChars(it,it->node->data+i,1)) return 0;
-                if (!raxStackPush(&it->stack,it->node)) return 0;
-                memcpy(&it->node,cp,sizeof(it->node));
-                /* Seek sub-tree max. */
-                if (!raxSeekGreatest(it)) return 0;
-            }
-        }
-
-        /* Return the key: this could be the key we found scanning a new
-         * subtree, or if we did not find a new subtree to explore here,
-         * before giving up with this node, check if it's a key itself. */
-        if (it->node->iskey) {
-            it->data = raxGetData(it->node);
-            return 1;
-        }
-    }
-}
-
-/* Seek an iterator at the specified element.
- * Return 0 if the seek failed for syntax error or out of memory. Otherwise
- * 1 is returned. When 0 is returned for out of memory, errno is set to
- * the ENOMEM value. */
-int raxSeek(raxIterator *it, const char *op, unsigned char *ele, size_t len) {
-    int eq = 0, lt = 0, gt = 0, first = 0, last = 0;
-
-    it->stack.items = 0; /* Just resetting. Intialized by raxStart(). */
-    it->flags |= RAX_ITER_JUST_SEEKED;
-    it->flags &= ~RAX_ITER_EOF;
-    it->key_len = 0;
-    it->node = NULL;
-
-    /* Set flags according to the operator used to perform the seek. */
-    if (op[0] == '>') {
-        gt = 1;
-        if (op[1] == '=') eq = 1;
-    } else if (op[0] == '<') {
-        lt = 1;
-        if (op[1] == '=') eq = 1;
-    } else if (op[0] == '=') {
-        eq = 1;
-    } else if (op[0] == '^') {
-        first = 1;
-    } else if (op[0] == '$') {
-        last = 1;
-    } else {
-        errno = 0;
-        return 0; /* Error. */
-    }
-
-    /* If there are no elements, set the EOF condition immediately and
-     * return. */
-    if (it->rt->numele == 0) {
-        it->flags |= RAX_ITER_EOF;
-        return 1;
-    }
-
-    if (first) {
-        /* Seeking the first key greater or equal to the empty string
-         * is equivalent to seeking the smaller key available. */
-        return raxSeek(it,">=",NULL,0);
-    }
-
-    if (last) {
-        /* Find the greatest key taking always the last child till a
-         * final node is found. */
-        it->node = it->rt->head;
-        if (!raxSeekGreatest(it)) return 0;
-        assert(it->node->iskey);
-        it->data = raxGetData(it->node);
-        return 1;
-    }
-
-    /* We need to seek the specified key. What we do here is to actually
-     * perform a lookup, and later invoke the prev/next key code that
-     * we already use for iteration. */
-    int splitpos = 0;
-    size_t i = raxLowWalk(it->rt,ele,len,&it->node,NULL,&splitpos,&it->stack);
-
-    /* Return OOM on incomplete stack info. */
-    if (it->stack.oom) return 0;
-
-    if (eq && i == len && (!it->node->iscompr || splitpos == 0) &&
-        it->node->iskey)
-    {
-        /* We found our node, since the key matches and we have an
-         * "equal" condition. */
-        if (!raxIteratorAddChars(it,ele,len)) return 0; /* OOM. */
-        it->data = raxGetData(it->node);
-    } else if (lt || gt) {
-        /* Exact key not found or eq flag not set. We have to set as current
-         * key the one represented by the node we stopped at, and perform
-         * a next/prev operation to seek. To reconstruct the key at this node
-         * we start from the parent and go to the current node, accumulating
-         * the characters found along the way. */
-        if (!raxStackPush(&it->stack,it->node)) return 0;
-        for (size_t j = 1; j < it->stack.items; j++) {
-            raxNode *parent = it->stack.stack[j-1];
-            raxNode *child = it->stack.stack[j];
-            if (parent->iscompr) {
-                if (!raxIteratorAddChars(it,parent->data,parent->size))
-                    return 0;
-            } else {
-                raxNode **cp = raxNodeFirstChildPtr(parent);
-                unsigned char *p = parent->data;
-                while(1) {
-                    raxNode *aux;
-                    memcpy(&aux,cp,sizeof(aux));
-                    if (aux == child) break;
-                    cp++;
-                    p++;
-                }
-                if (!raxIteratorAddChars(it,p,1)) return 0;
-            }
-        }
-        raxStackPop(&it->stack);
-
-        /* We need to set the iterator in the correct state to call next/prev
-         * step in order to seek the desired element. */
-        debugf("After initial seek: i=%d len=%d key=%.*s\n",
-            (int)i, (int)len, (int)it->key_len, it->key);
-        if (i != len && !it->node->iscompr) {
-            /* If we stopped in the middle of a normal node because of a
-             * mismatch, add the mismatching character to the current key
-             * and call the iterator with the 'noup' flag so that it will try
-             * to seek the next/prev child in the current node directly based
-             * on the mismatching character. */
-            if (!raxIteratorAddChars(it,ele+i,1)) return 0;
-            debugf("Seek normal node on mismatch: %.*s\n",
-                (int)it->key_len, (char*)it->key);
-
-            it->flags &= ~RAX_ITER_JUST_SEEKED;
-            if (lt && !raxIteratorPrevStep(it,1)) return 0;
-            if (gt && !raxIteratorNextStep(it,1)) return 0;
-            it->flags |= RAX_ITER_JUST_SEEKED; /* Ignore next call. */
-        } else if (i != len && it->node->iscompr) {
-            debugf("Compressed mismatch: %.*s\n",
-                (int)it->key_len, (char*)it->key);
-            /* In case of a mismatch within a compressed node. */
-            int nodechar = it->node->data[splitpos];
-            int keychar = ele[i];
-            it->flags &= ~RAX_ITER_JUST_SEEKED;
-            if (gt) {
-                /* If the key the compressed node represents is greater
-                 * than our seek element, continue forward, otherwise set the
-                 * state in order to go back to the next sub-tree. */
-                if (nodechar > keychar) {
-                    if (!raxIteratorNextStep(it,0)) return 0;
-                } else {
-                    if (!raxIteratorAddChars(it,it->node->data,it->node->size))
-                        return 0;
-                    if (!raxIteratorNextStep(it,1)) return 0;
-                }
-            }
-            if (lt) {
-                /* If the key the compressed node represents is smaller
-                 * than our seek element, seek the greater key in this
-                 * subtree, otherwise set the state in order to go back to
-                 * the previous sub-tree. */
-                if (nodechar < keychar) {
-                    if (!raxSeekGreatest(it)) return 0;
-                    it->data = raxGetData(it->node);
-                } else {
-                    if (!raxIteratorAddChars(it,it->node->data,it->node->size))
-                        return 0;
-                    if (!raxIteratorPrevStep(it,1)) return 0;
-                }
-            }
-            it->flags |= RAX_ITER_JUST_SEEKED; /* Ignore next call. */
-        } else {
-            debugf("No mismatch: %.*s\n",
-                (int)it->key_len, (char*)it->key);
-            /* If there was no mismatch we are into a node representing the
-             * key, (but which is not a key or the seek operator does not
-             * include 'eq'), or we stopped in the middle of a compressed node
-             * after processing all the key. Continue iterating as this was
-             * a legitimate key we stopped at. */
-            it->flags &= ~RAX_ITER_JUST_SEEKED;
-            if (it->node->iscompr && it->node->iskey && splitpos && lt) {
-                /* If we stopped in the middle of a compressed node with
-                 * perfect match, and the condition is to seek a key "<" than
-                 * the specified one, then if this node is a key it already
-                 * represents our match. For instance we may have nodes:
-                 *
-                 * "f" -> "oobar" = 1 -> "" = 2
-                 *
-                 * Representing keys "f" = 1, "foobar" = 2. A seek for
-                 * the key < "foo" will stop in the middle of the "oobar"
-                 * node, but will be our match, representing the key "f".
-                 *
-                 * So in that case, we don't seek backward. */
-                it->data = raxGetData(it->node);
-            } else {
-                if (gt && !raxIteratorNextStep(it,0)) return 0;
-                if (lt && !raxIteratorPrevStep(it,0)) return 0;
-            }
-            it->flags |= RAX_ITER_JUST_SEEKED; /* Ignore next call. */
-        }
-    } else {
-        /* If we are here just eq was set but no match was found. */
-        it->flags |= RAX_ITER_EOF;
-        return 1;
-    }
-    return 1;
-}
-
-/* Go to the next element in the scope of the iterator 'it'.
- * If EOF (or out of memory) is reached, 0 is returned, otherwise 1 is
- * returned. In case 0 is returned because of OOM, errno is set to ENOMEM. */
-int raxNext(raxIterator *it) {
-    if (!raxIteratorNextStep(it,0)) {
-        errno = ENOMEM;
-        return 0;
-    }
-    if (it->flags & RAX_ITER_EOF) {
-        errno = 0;
-        return 0;
-    }
-    return 1;
-}
-
-/* Go to the previous element in the scope of the iterator 'it'.
- * If EOF (or out of memory) is reached, 0 is returned, otherwise 1 is
- * returned. In case 0 is returned because of OOM, errno is set to ENOMEM. */
-int raxPrev(raxIterator *it) {
-    if (!raxIteratorPrevStep(it,0)) {
-        errno = ENOMEM;
-        return 0;
-    }
-    if (it->flags & RAX_ITER_EOF) {
-        errno = 0;
-        return 0;
-    }
-    return 1;
-}
-
-/* Perform a random walk starting in the current position of the iterator.
- * Return 0 if the tree is empty or on out of memory. Otherwise 1 is returned
- * and the iterator is set to the node reached after doing a random walk
- * of 'steps' steps. If the 'steps' argument is 0, the random walk is performed
- * using a random number of steps between 1 and two times the logarithm of
- * the number of elements.
- *
- * NOTE: if you use this function to generate random elements from the radix
- * tree, expect a disappointing distribution. A random walk produces good
- * random elements if the tree is not sparse, however in the case of a radix
- * tree certain keys will be reported much more often than others. At least
- * this function should be able to expore every possible element eventually. */
-int raxRandomWalk(raxIterator *it, size_t steps) {
-    if (it->rt->numele == 0) {
-        it->flags |= RAX_ITER_EOF;
-        return 0;
-    }
-
-    if (steps == 0) {
-        size_t fle = 1+floor(log(it->rt->numele));
-        fle *= 2;
-        steps = 1 + rand() % fle;
-    }
-
-    raxNode *n = it->node;
-    while(steps > 0 || !n->iskey) {
-        int numchildren = n->iscompr ? 1 : n->size;
-        int r = rand() % (numchildren+(n != it->rt->head));
-
-        if (r == numchildren) {
-            /* Go up to parent. */
-            n = raxStackPop(&it->stack);
-            int todel = n->iscompr ? n->size : 1;
-            raxIteratorDelChars(it,todel);
-        } else {
-            /* Select a random child. */
-            if (n->iscompr) {
-                if (!raxIteratorAddChars(it,n->data,n->size)) return 0;
-            } else {
-                if (!raxIteratorAddChars(it,n->data+r,1)) return 0;
-            }
-            raxNode **cp = raxNodeFirstChildPtr(n)+r;
-            if (!raxStackPush(&it->stack,n)) return 0;
-            memcpy(&n,cp,sizeof(n));
-        }
-        if (n->iskey) steps--;
-    }
-    it->node = n;
-    it->data = raxGetData(it->node);
-    return 1;
-}
-
-/* Compare the key currently pointed by the iterator to the specified
- * key according to the specified operator. Returns 1 if the comparison is
- * true, otherwise 0 is returned. */
-int raxCompare(raxIterator *iter, const char *op, unsigned char *key, size_t key_len) {
-    int eq = 0, lt = 0, gt = 0;
-
-    if (op[0] == '=' || op[1] == '=') eq = 1;
-    if (op[0] == '>') gt = 1;
-    else if (op[0] == '<') lt = 1;
-    else if (op[1] != '=') return 0; /* Syntax error. */
-
-    size_t minlen = key_len < iter->key_len ? key_len : iter->key_len;
-    int cmp = memcmp(iter->key,key,minlen);
-
-    /* Handle == */
-    if (lt == 0 && gt == 0) return cmp == 0 && key_len == iter->key_len;
-
-    /* Handle >, >=, <, <= */
-    if (cmp == 0) {
-        /* Same prefix: longer wins. */
-        if (eq && key_len == iter->key_len) return 1;
-        else if (lt) return iter->key_len < key_len;
-        else if (gt) return iter->key_len > key_len;
-        else return 0; /* Avoid warning, just 'eq' is handled before. */
-    } else if (cmp > 0) {
-        return gt ? 1 : 0;
-    } else /* (cmp < 0) */ {
-        return lt ? 1 : 0;
-    }
-}
-
-/* Free the iterator. */
 void raxStop(raxIterator *it) {
     if (it->key != it->key_static_string) rax_free(it->key);
-    raxStackFree(&it->stack);
 }
 
-/* Return if the iterator is in an EOF state. This happens when raxSeek()
- * failed to seek an appropriate element, so that raxNext() or raxPrev()
- * will return zero, or when an EOF condition was reached while iterating
- * with raxNext() and raxPrev(). */
 int raxEOF(raxIterator *it) {
     return it->flags & RAX_ITER_EOF;
 }
 
-/* Return the number of elements inside the radix tree. */
-uint64_t raxSize(rax *rax) {
-    return rax->numele;
+/* No cursor field changes until the last fallible operation succeeds.
+ * Growth within a block can happen when a longer suffix follows a short
+ * key. Preserve the already decoded bytes when leaving static storage. */
+static int reserveKey(raxIterator *it, size_t need) {
+    if (need <= it->key_max) return 1;
+    int local = it->key == it->key_static_string;
+    byte *key = rax_realloc(local ? NULL : it->key,need);
+    if (!key) {
+        errno = ENOMEM;
+        return 0;
+    }
+    if (local) memcpy(key,it->key,it->key_len);
+    it->key = key;
+    it->key_max = need;
+    return 1;
 }
 
-/* ----------------------------- Introspection ------------------------------ */
+static inline void setRecord(raxIterator *it, unsigned index, byte *next, size_t len) {
+    it->next = next;
+    it->key_len = len;
+    it->index = index;
+    it->data = valueAt(it->block,index);
+    it->cursor.isnull = it->data == NULL;
+}
 
-/* This function is mostly used for debugging and learning purposes.
- * It shows an ASCII representation of a tree on standard output, outling
- * all the nodes and the contained keys.
- *
- * The representation is as follow:
- *
- *  "foobar" (compressed node)
- *  [abc] (normal node with three children)
- *  [abc]=0x12345678 (node is a key, pointing to value 0x12345678)
- *  [] (a normal empty node)
- *
- *  Children are represented in new idented lines, each children prefixed by
- *  the "`-(x)" string, where "x" is the edge byte.
- *
- *  [abc]
- *   `-(a) "ladin"
- *   `-(b) [kj]
- *   `-(c) []
- *
- *  However when a node has a single child the following representation
- *  is used instead:
- *
- *  [abc] -> "ladin" -> []
- */
+static inline int advanceRecord(raxIterator *it, raxNode *n, unsigned index) {
+    unsigned shared = 0, tail = n->width;
+    byte *p = it->next;
+    if (!tail) p = readRecord(p,&shared,&tail);
+    size_t start = it->depth+prefixLen(n)+shared;
+    if (start+tail > it->key_max && !reserveKey(it,start+tail)) return 0;
+    if (n->pair) decodePair(it->key+start,p,index);
+    else if (tail) memcpy(it->key+start,p,tail);
+    setRecord(it,index,n->pair ? p : p+tail,start+tail);
+    return 1;
+}
 
-/* The actual implementation of raxShow(). */
-void raxRecursiveShow(int level, int lpad, raxNode *n) {
-    char s = n->iscompr ? '"' : '[';
-    char e = n->iscompr ? '"' : ']';
-
-    int numchars = printf("%c%.*s%c", s, n->size, n->data, e);
-    if (n->iskey) {
-        numchars += printf("=%p",raxGetData(n));
+/* Build offsets lazily on the first reverse step. Recover just the bytes
+ * not shared with the current key, walking backwards to their owners. */
+static int retreatRecord(raxIterator *it, raxNode *n, unsigned index) {
+    size_t base = it->depth+prefixLen(n);
+    byte *start = leafPrefix(n)+prefixLen(n);
+    unsigned shared = 0, tail = n->width;
+    byte *p;
+    uint16_t offsets[BLOCK_KEYS];
+    if (tail) {
+        p = n->pair ? start : start+index*tail;
+    } else {
+        if (!it->indexed) {
+            p = start;
+            for (unsigned i = 0; i < n->size; i++) {
+                offsets[i] = (uint16_t)(p-start);
+                p = readRecord(p,&shared,&tail);
+                p += tail;
+            }
+        }
+        unsigned off = it->indexed ? it->offsets[index] : offsets[index];
+        p = readRecord(start+off,&shared,&tail);
     }
-
-    int numchildren = n->iscompr ? 1 : n->size;
-    /* Note that 7 and 4 magic constants are the string length
-     * of " `-(x) " and " -> " respectively. */
-    if (level) {
-        lpad += (numchildren > 1) ? 7 : 4;
-        if (numchildren == 1) lpad += numchars;
+    size_t len = base+shared+tail;
+    if (len > it->key_max && !reserveKey(it,len)) return 0;
+    if (!n->width && !it->indexed) {
+        memcpy(it->offsets,offsets,n->size*sizeof(*offsets));
+        it->indexed = n->size;
     }
-    raxNode **cp = raxNodeFirstChildPtr(n);
-    for (int i = 0; i < numchildren; i++) {
-        char *branch = " `-(%c) ";
-        if (numchildren > 1) {
-            printf("\n");
-            for (int j = 0; j < lpad; j++) putchar(' ');
-            printf(branch,n->data[i]);
+    if (n->pair) decodePair(it->key+base,p,index);
+    else if (tail) memcpy(it->key+base+shared,p,tail);
+    setRecord(it,index,n->pair ? p : p+tail,len);
+    if (shared) {
+        unsigned keep, unused;
+        readRecord(start+it->offsets[index+1],&keep,&unused);
+        while (shared > keep) {
+            unsigned need = shared;
+            p = readRecord(start+it->offsets[--index],&shared,&tail);
+            if (shared < need) memcpy(it->key+base+shared,p,need-shared);
+            else shared = need;
+        }
+    }
+    return 1;
+}
+
+/* Parent links let a seek finish all comparisons (even against it->key)
+ * before reconstructing the path. Only the target record determines the
+ * required capacity. */
+static int position(raxIterator *it, raxNode *parent, unsigned slot,
+                    raxNode *n, unsigned index, size_t depth) {
+    byte *base = leafPrefix(n), *start = base+prefixLen(n);
+    byte *p = n->pair ? start : start+index*n->width;
+    size_t prefix = depth+prefixLen(n);
+    unsigned shared = 0, tail = n->width;
+    if (!tail && n->size > 1) {
+        for (unsigned i = 0; i <= index; i++) {
+            p = readRecord(p,&shared,&tail);
+            if (i < index) p += tail;
+        }
+    }
+    size_t len = prefix+shared+tail;
+    if (!reserveKey(it,len)) return 0;
+    it->parent = parent;
+    it->child = slot;
+    it->block = n;
+    it->depth = depth;
+    it->indexed = 0;
+    it->node = &it->cursor;
+    size_t off = depth;
+    for (raxNode *a = parent; off; a = parentOf(a)) {
+        size_t d = prefixLen(a);
+        off -= d;
+        if (d) memcpy(it->key+off,branchPrefix(a),d);
+    }
+    if (prefixLen(n)) memcpy(it->key+depth,base,prefixLen(n));
+    if (shared) {
+        /* An earlier tail can be longer than the sought key. Only its
+         * contribution to the final shared prefix fits the buffer. */
+        byte *q = start;
+        for (unsigned i = 0; i < index; i++) {
+            unsigned skip, bytes;
+            q = readRecord(q,&skip,&bytes);
+            if (skip < shared) {
+                unsigned take = bytes < shared-skip ? bytes : shared-skip;
+                if (take) memcpy(it->key+prefix+skip,q,take);
+            }
+            q += bytes;
+        }
+    }
+    if (n->pair) decodePair(it->key+prefix,p,index);
+    else if (tail) memcpy(it->key+prefix+shared,p,tail);
+    setRecord(it,index,n->pair ? p : p+tail,len);
+    return 1;
+}
+
+/* The callback visits physical nodes, excluding the root. A relocated
+ * branch also changes the upward links of its immediate branch children. */
+static raxNode *visit(raxIterator *it, raxNode *parent, unsigned slot) {
+    raxNode *n = children(parent)[slot];
+    if (it->node_cb && it->node_cb(&n)) {
+        attach(it->rt,parent,slot,n);
+        if (n->kind == BRANCH) adopt(n);
+    }
+    return n;
+}
+
+static int neighbor(raxIterator *it, raxNode *parent, unsigned slot, size_t depth, int forward) {
+    while (parent) {
+        if (forward ? slot+1 < parent->size : slot > 0) {
+            slot = forward ? slot+1 : slot-1;
+            raxNode *n = forward ? visit(it,parent,slot) : children(parent)[slot];
+            while (n->kind == BRANCH) {
+                depth += prefixLen(n);
+                parent = n;
+                slot = forward ? 0 : n->size-1;
+                n = forward ? visit(it,parent,slot) : children(parent)[slot];
+            }
+            return position(it,parent,slot,n,forward ? 0 : n->size-1,depth);
+        }
+        raxNode *child = parent;
+        depth -= prefixLen(child);
+        parent = parentOf(child);
+        if (parent) slot = childIndex(parent,child);
+    }
+    it->flags |= RAX_ITER_EOF;
+    return 1;
+}
+
+static int seek(raxIterator *it, const char *op, byte *s, size_t len) {
+    char dir = op ? op[0] : 0;
+    int edge = dir == '^' ? -1 : dir == '$' ? 1 : 0;
+    if (!edge && dir != '=' && dir != '>' && dir != '<') {
+        errno = 0;
+        return 0;
+    }
+    it->flags = (it->flags & RAX_ITER_SAFE) | RAX_ITER_JUST_SEEKED;
+    if (!it->rt->numele) {
+        it->flags |= RAX_ITER_EOF;
+        return 1;
+    }
+    /* Delay changing the key buffer: s may be it->key, even if its old
+     * physical block was deleted before this seek. */
+    raxNode *parent = NULL, *n = it->rt->head;
+    unsigned slot = 0;
+    size_t depth = 0;
+    while (n->kind == BRANCH) {
+        if (!edge && prefixLen(n)) {
+            size_t min = len < prefixLen(n) ? len : prefixLen(n);
+            int c = min ? memcmp(s,branchPrefix(n),min) : 0;
+            if (c) edge = c < 0 ? -1 : 1;
+            else if (len < prefixLen(n)) edge = -1;
+        }
+        parent = n;
+        slot = edge < 0 ? 0u : edge > 0 ? (unsigned)(n->size-1) : route(n,s,len);
+        size_t d = prefixLen(n);
+        if (!edge && d) { s += d; len -= d; }
+        depth += d;
+        n = dir == '^' ? visit(it,parent,slot) : children(parent)[slot];
+    }
+    if (dir == '^' || dir == '$')
+        return position(it,parent,slot,n,dir == '^' ? 0 : n->size-1,depth);
+    int exact = 0;
+    unsigned pos = edge < 0 ? 0 : edge > 0 ? n->size : lowerBound(n,s,len,&exact,NULL);
+    if (dir == '=') {
+        if (!exact) { it->flags |= RAX_ITER_EOF; return 1; }
+    } else if (dir == '<') {
+        if (!exact || op[1] != '=') {
+            if (!pos) return neighbor(it,parent,slot,depth,0);
+            pos--;
+        }
+    } else {
+        if (exact && op[1] != '=') pos++;
+        if (pos == n->size) return neighbor(it,parent,slot,depth,1);
+    }
+    return position(it,parent,slot,n,pos,depth);
+}
+
+int raxSeek(raxIterator *it, const char *op, byte *s, size_t len) {
+    int flags = it->flags;
+    if (seek(it,op,s,len)) return 1;
+    it->flags = flags;
+    return 0;
+}
+
+static inline int step(raxIterator *it, int forward) {
+    if (it->flags & RAX_ITER_EOF) { errno = 0; return 0; }
+    if (it->flags & RAX_ITER_SAFE) {
+        int first = it->flags & RAX_ITER_JUST_SEEKED;
+        const char *op = forward ? (first ? ">=" : ">") : (first ? "<=" : "<");
+        if (!raxSeek(it,op,it->key,it->key_len)) return 0;
+        it->flags &= ~RAX_ITER_JUST_SEEKED;
+    } else if (it->flags & RAX_ITER_JUST_SEEKED) {
+        it->flags &= ~RAX_ITER_JUST_SEEKED;
+        return 1;
+    } else {
+        raxNode *n = it->block;
+        unsigned i = it->index;
+        if (forward && i+1 < n->size) return advanceRecord(it,n,i+1);
+        if (!forward && i) return retreatRecord(it,n,i-1);
+        if (!neighbor(it,it->parent,it->child,it->depth,forward)) return 0;
+    }
+    if (it->flags & RAX_ITER_EOF) { errno = 0; return 0; }
+    return 1;
+}
+
+int raxNext(raxIterator *it) { return step(it,1); }
+int raxPrev(raxIterator *it) { return step(it,0); }
+
+int raxRandomWalk(raxIterator *it, size_t steps) {
+    if (!it->rt->numele) {
+        it->flags |= RAX_ITER_EOF;
+        return 0;
+    }
+    if (!steps) steps = 1 + rand() % (2*(1+(size_t)log((double)it->rt->numele)));
+    raxNode *n = it->rt->head, *parent = NULL;
+    unsigned slot = 0;
+    if (!(it->flags & RAX_ITER_EOF)) {
+        if (it->flags & RAX_ITER_SAFE) {
+            size_t len = it->key_len;
+            byte *s = it->key;
+            while (n->kind == BRANCH) {
+                size_t d = prefixLen(n);
+                if (len < d || (d && memcmp(branchPrefix(n),s,d))) break;
+                parent = n;
+                slot = route(n,s,len);
+                n = children(n)[slot];
+                s += d;
+                len -= d;
+            }
         } else {
-            printf(" -> ");
+            n = it->block;
+            parent = it->parent;
+            slot = it->child;
         }
-        raxNode *child;
-        memcpy(&child,cp,sizeof(child));
-        raxRecursiveShow(level+1,lpad,child);
-        cp++;
+    }
+    do {
+        if (n->kind == LEAF && parent) n = parent;
+        while (n->kind == BRANCH) {
+            parent = parentOf(n);
+            slot = rand() % (n->size+(parent != NULL));
+            if (slot == n->size) n = parent;
+            else {
+                parent = n;
+                n = children(n)[slot];
+            }
+        }
+    } while (--steps);
+    size_t depth = 0;
+    for (raxNode *a = parent; a; a = parentOf(a)) depth += prefixLen(a);
+    if (!position(it,parent,slot,n,rand()%n->size,depth)) return 0;
+    it->flags &= RAX_ITER_SAFE;
+    return 1;
+}
+
+int raxCompare(raxIterator *it, const char *op, byte *key, size_t len) {
+    if (!op || !op[0]) return 0;
+    if (op[0] == '=') {
+        if (op[1] != '=' || op[2]) return 0;
+    } else if (op[0] == '>' || op[0] == '<') {
+        if (op[1] && (op[1] != '=' || op[2])) return 0;
+    } else return 0;
+    int c = compare(it->key,it->key_len,key,len);
+    if (!c) return op[1] == '=';
+    return c > 0 ? op[0] == '>' : op[0] == '<';
+}
+
+void raxSetData(raxNode *n, void *data) {
+    if (n->kind == CURSOR) {
+        raxIterator *it = (raxIterator *)((byte *)n - offsetof(raxIterator,cursor));
+        int flags = it->flags;
+        /* A safe cursor can outlive its key. Do not resurrect a deletion. */
+        if (flags & RAX_ITER_SAFE) {
+            if (!raxSeek(it,"==",it->key,it->key_len)) return;
+            int missing = raxEOF(it);
+            it->flags = flags;
+            if (missing) { errno = ENOENT; return; }
+        }
+        errno = 0;
+        int inserted = raxInsert(it->rt,it->key,it->key_len,data,NULL);
+        if (!inserted && errno == ENOMEM) return;
+        /* An overwrite may have moved the block. The unchanged length
+         * guarantees that refreshing the cursor needs no allocation. */
+        raxSeek(it,"==",it->key,it->key_len);
+        it->flags = flags;
+    } else if (n->kind == LEAF && n->size == 1 && n->values == DENSE) {
+        memcpy(valueSlot(n,0),&data,sizeof(data));
+        n->isnull = data == NULL;
+    } else {
+        /* A multi-key physical block does not identify a single value. */
+        errno = EINVAL;
     }
 }
 
-/* Show a tree, as outlined in the comment above. */
-void raxShow(rax *rax) {
-    raxRecursiveShow(0,0,rax->head);
-    putchar('\n');
-}
-
-/* Used by debugnode() macro to show info about a given node. */
-void raxDebugShowNode(const char *msg, raxNode *n) {
-    if (raxDebugMsg == 0) return;
-    printf("%s: %p [%.*s] key:%d size:%d children:",
-        msg, (void*)n, (int)n->size, (char*)n->data, n->iskey, n->size);
-    int numcld = n->iscompr ? 1 : n->size;
-    raxNode **cldptr = raxNodeLastChildPtr(n) - (numcld-1);
-    while(numcld--) {
-        raxNode *child;
-        memcpy(&child,cldptr,sizeof(child));
-        cldptr++;
-        printf("%p ", (void*)child);
-    }
-    printf("\n");
-    fflush(stdout);
-}
-
-/* Touch all the nodes of a tree returning a check sum. This is useful
- * in order to make Valgrind detect if there is something wrong while
- * reading the data structure.
- *
- * This function was used in order to identify Rax bugs after a big refactoring
- * using this technique:
- *
- * 1. The rax-test is executed using Valgrind, adding a printf() so that for
- *    the fuzz tester we see what iteration in the loop we are in.
- * 2. After every modification of the radix tree made by the fuzz tester
- *    in rax-test.c, we add a call to raxTouch().
- * 3. Now as soon as an operation will corrupt the tree, raxTouch() will
- *    detect it (via Valgrind) immediately. We can add more calls to narrow
- *    the state.
- * 4. At this point a good idea is to enable Rax debugging messages immediately
- *    before the moment the tree is corrupted, to see what happens.
- */
-unsigned long raxTouch(raxNode *n) {
-    debugf("Touching %p\n", (void*)n);
+unsigned long raxTouch(raxNode *root) {
     unsigned long sum = 0;
-    if (n->iskey) {
-        sum += (unsigned long)raxGetData(n);
+    raxNode *n = root, *parent = NULL;
+    unsigned slot = 0;
+    if (root->kind == CURSOR) {
+        raxIterator *it = (raxIterator *)((byte *)root - offsetof(raxIterator,cursor));
+        return (unsigned long)(uintptr_t)it->data;
     }
-
-    int numchildren = n->iscompr ? 1 : n->size;
-    raxNode **cp = raxNodeFirstChildPtr(n);
-    int count = 0;
-    for (int i = 0; i < numchildren; i++) {
-        if (numchildren > 1) {
-            sum += (long)n->data[i];
+    for (;;) {
+        if (n->kind == BRANCH) {
+            parent = n;
+            slot = 0;
+            n = children(n)[0];
+            continue;
         }
-        raxNode *child;
-        memcpy(&child,cp,sizeof(child));
-        if (child == (void*)0x65d1760) count++;
-        if (count > 1) exit(1);
-        sum += raxTouch(child);
-        cp++;
+        for (unsigned i = 0; i < n->size; i++)
+            sum += (unsigned long)(uintptr_t)valueAt(n,i);
+        while (parent && ++slot == parent->size) {
+            if (parent == root) return sum;
+            n = parent;
+            parent = parentOf(n);
+            slot = childIndex(parent,n);
+        }
+        if (!parent) return sum;
+        sum += bounds(parent)[slot-1];
+        n = children(parent)[slot];
     }
-    return sum;
+}
+
+void raxShow(rax *rt) {
+    raxIterator it;
+    raxStart(&it,rt);
+    printf("rax: %llu keys, %llu nodes\n",(unsigned long long)rt->numele,
+           (unsigned long long)rt->numnodes);
+    if (raxSeek(&it,"^",NULL,0)) {
+        while (raxNext(&it)) {
+            if (!it.index) printf("  block (%u keys, %zu shared bytes)\n",
+                                  it.block->size,prefixLen(it.block));
+            printf("    \"");
+            for (size_t i = 0; i < it.key_len; i++) {
+                unsigned c = it.key[i];
+                if (c >= 32 && c < 127 && c != '"' && c != '\\') putchar(c);
+                else printf("\\x%02x",c);
+            }
+            printf("\" -> %p\n",it.data);
+        }
+    }
+    raxStop(&it);
 }
